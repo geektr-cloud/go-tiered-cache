@@ -14,9 +14,10 @@ type upstream struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	offset    int64
-	end       int64
-	destroyed bool
+	offset           int64
+	end              int64
+	reconcilePending int64
+	destroyed        bool
 
 	closeOnce sync.Once
 }
@@ -83,7 +84,6 @@ func (c *PassiveCache) reconcile() {
 		}
 		c.upstreams[u] = struct{}{}
 		c.refreshActivityLocked()
-		c.signalLocked()
 		c.wg.Add(1)
 		c.mu.Unlock()
 		go c.runUpstream(u)
@@ -152,7 +152,6 @@ func (c *PassiveCache) pruneUpstreamsLocked() []*upstream {
 	}
 	if len(removed) > 0 {
 		c.refreshActivityLocked()
-		c.signalLocked()
 	}
 	return removed
 }

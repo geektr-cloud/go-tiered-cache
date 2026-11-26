@@ -144,10 +144,10 @@ func (c *PassiveCache) ReadSection(ctx context.Context, offset, size int64) (io.
 		ctx:    ctx,
 		offset: offset,
 		end:    offset + size,
+		notify: make(chan struct{}, 1),
 	}
 	c.downstreams[d] = struct{}{}
 	c.refreshActivityLocked()
-	c.signalLocked()
 
 	c.wg.Add(1)
 	d.stopCancel = context.AfterFunc(ctx, func() {
@@ -196,7 +196,7 @@ func (c *PassiveCache) Close() error {
 		}
 		clear(c.downstreams)
 		c.refreshActivityLocked()
-		c.signalLocked()
+		c.signalAllLocked()
 		c.mu.Unlock()
 
 		for _, u := range readers {
@@ -278,15 +278,30 @@ func (c *PassiveCache) setExtent(extent Extent) {
 
 	c.extentKnown = true
 	c.extentEnd = extent.End
-	c.signalLocked()
+	c.signalAllLocked()
 	c.maybeStartStoreLocked()
 	c.mu.Unlock()
 	c.requestReconcile()
 }
 
-func (c *PassiveCache) signalLocked() {
+func (c *PassiveCache) signalAllLocked() {
 	close(c.changed)
 	c.changed = make(chan struct{})
+}
+
+func (c *PassiveCache) signalDownstreamLocked(d *downstream) {
+	select {
+	case d.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *PassiveCache) signalFragmentLocked(start, end int64) {
+	for d := range c.downstreams {
+		if d.offset >= start && d.offset < end {
+			c.signalDownstreamLocked(d)
+		}
+	}
 }
 
 func (c *PassiveCache) refreshActivityLocked() {
@@ -315,7 +330,7 @@ func (c *PassiveCache) deactivateDownstreamLocked(d *downstream) {
 		c.refreshActivityLocked()
 	}
 	c.stopDownstreamCancelLocked(d)
-	c.signalLocked()
+	c.signalDownstreamLocked(d)
 }
 
 func (c *PassiveCache) failDownstreamLocked(d *downstream, err error) {
@@ -352,7 +367,7 @@ func (c *PassiveCache) terminate(err error) {
 	}
 	clear(c.downstreams)
 	c.refreshActivityLocked()
-	c.signalLocked()
+	c.signalAllLocked()
 	c.mu.Unlock()
 
 	for _, u := range readers {

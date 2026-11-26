@@ -95,6 +95,7 @@ func TestLargeScalePureMemory(t *testing.T) {
 	}
 	close(start)
 	readers.Wait()
+	mainReadElapsed := time.Since(started)
 	close(errCh)
 	for err := range errCh {
 		if err != nil {
@@ -102,19 +103,24 @@ func TestLargeScalePureMemory(t *testing.T) {
 		}
 	}
 
+	handoffWaitStarted := time.Now()
 	waitFor(t, func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.useStore && !c.storeActive
 	})
+	handoffWaitElapsed := time.Since(handoffWaitStarted)
 	if cache.reclaimCount() != 1 || !store.isFinalized() || store.writtenBytes() != config.objectSize {
 		t.Fatalf("invalid handoff: reclaims=%d finalized=%v store bytes=%d", cache.reclaimCount(), store.isFinalized(), store.writtenBytes())
 	}
 
 	callsAfterHandoff := source.callCount()
+	storeVerifyStarted := time.Now()
 	if err := verifyGeneratedReaderAt(store, config.objectSize, config.readerBuffer); err != nil {
 		t.Fatal(err)
 	}
+	storeVerifyElapsed := time.Since(storeVerifyStarted)
+	cooldownStarted := time.Now()
 	for i := 0; i < 64; i++ {
 		rng := rand.New(rand.NewSource(largeExperimentSeed + 100000 + int64(i)))
 		offset := rng.Int63n(config.objectSize - 1)
@@ -123,6 +129,7 @@ func TestLargeScalePureMemory(t *testing.T) {
 			t.Fatalf("post-handoff reader %d: %v", i, err)
 		}
 	}
+	cooldownElapsed := time.Since(cooldownStarted)
 	if source.callCount() != callsAfterHandoff {
 		t.Fatal("post-handoff reads opened an upstream")
 	}
@@ -134,19 +141,26 @@ func TestLargeScalePureMemory(t *testing.T) {
 	monitor.stop()
 	runtime.GC()
 	metrics := largeExperimentMetrics{
-		ObjectBytes:        config.objectSize,
-		Readers:            config.readers,
-		MaxUpstreams:       config.maxUpstreams,
-		BufferBytes:        config.bufferSize,
-		ReaderBufferBytes:  config.readerBuffer,
-		ElapsedSeconds:     elapsed.Seconds(),
-		BaselineHeapBytes:  baselineHeap,
-		FinalHeapBytes:     currentHeapAlloc(),
-		PeakHeapBytes:      monitor.peakHeap.Load(),
-		PeakHeapInuseBytes: monitor.peakHeapInuse.Load(),
-		PeakRSSBytes:       monitor.peakRSS.Load(),
-		UpstreamCalls:      source.callCount(),
-		UpstreamBytes:      source.bytesRead.Load(),
+		ObjectBytes:           config.objectSize,
+		Readers:               config.readers,
+		MaxUpstreams:          config.maxUpstreams,
+		BufferBytes:           config.bufferSize,
+		ReaderBufferBytes:     config.readerBuffer,
+		ElapsedSeconds:        elapsed.Seconds(),
+		MainReadSeconds:       mainReadElapsed.Seconds(),
+		HandoffWaitSeconds:    handoffWaitElapsed.Seconds(),
+		StoreVerifySeconds:    storeVerifyElapsed.Seconds(),
+		CooldownReadSeconds:   cooldownElapsed.Seconds(),
+		BaselineHeapBytes:     baselineHeap,
+		FinalHeapBytes:        currentHeapAlloc(),
+		PeakHeapBytes:         monitor.peakHeap.Load(),
+		PeakHeapInuseBytes:    monitor.peakHeapInuse.Load(),
+		PeakRSSBytes:          monitor.peakRSS.Load(),
+		UpstreamCalls:         source.callCount(),
+		UpstreamOpened:        source.opened.Load(),
+		UpstreamOpenCancelled: source.openCancelled.Load(),
+		UpstreamZeroRead:      source.zeroRead.Load(),
+		UpstreamBytes:         source.bytesRead.Load(),
 	}
 	metrics.ProcessPeakRSSBytes = processPeakRSS()
 	metrics.LogicalReadBytes = logicalReadBytes.Load()
@@ -208,6 +222,10 @@ type largeExperimentMetrics struct {
 	BufferBytes           int     `json:"buffer_bytes"`
 	ReaderBufferBytes     int     `json:"reader_buffer_bytes"`
 	ElapsedSeconds        float64 `json:"elapsed_seconds"`
+	MainReadSeconds       float64 `json:"main_read_seconds"`
+	HandoffWaitSeconds    float64 `json:"handoff_wait_seconds"`
+	StoreVerifySeconds    float64 `json:"store_verify_seconds"`
+	CooldownReadSeconds   float64 `json:"cooldown_read_seconds"`
 	LogicalReadBytes      int64   `json:"logical_read_bytes"`
 	ReadGiBPerSecond      float64 `json:"logical_read_gib_per_second"`
 	BaselineHeapBytes     uint64  `json:"baseline_heap_bytes"`
@@ -217,6 +235,9 @@ type largeExperimentMetrics struct {
 	PeakRSSBytes          uint64  `json:"peak_rss_bytes"`
 	ProcessPeakRSSBytes   uint64  `json:"process_peak_rss_bytes"`
 	UpstreamCalls         int64   `json:"upstream_calls"`
+	UpstreamOpened        int64   `json:"upstream_opened"`
+	UpstreamOpenCancelled int64   `json:"upstream_open_cancelled"`
+	UpstreamZeroRead      int64   `json:"upstream_zero_read"`
 	UpstreamBytes         int64   `json:"upstream_bytes"`
 	UpstreamAmplification float64 `json:"upstream_amplification"`
 }
@@ -440,25 +461,32 @@ type generatedSource struct {
 	seed    int64
 	maxRead int
 
-	calls     atomic.Int64
-	bytesRead atomic.Int64
+	calls         atomic.Int64
+	opened        atomic.Int64
+	openCancelled atomic.Int64
+	zeroRead      atomic.Int64
+	bytesRead     atomic.Int64
 }
 
 func (s *generatedSource) ReadSection(ctx context.Context, offset, size int64, extents chan<- Extent) (io.ReadCloser, error) {
 	sequence := s.calls.Add(1)
 	rng := rand.New(rand.NewSource(s.seed + sequence))
 	if rng.Intn(4) == 0 && !sleepWithContext(ctx, time.Duration(rng.Intn(100))*time.Microsecond) {
+		s.openCancelled.Add(1)
 		return nil, ctx.Err()
 	}
 	select {
 	case extents <- Extent{End: s.size}:
 	case <-ctx.Done():
+		s.openCancelled.Add(1)
 		return nil, ctx.Err()
 	}
+	s.opened.Add(1)
 	return &generatedReadCloser{
 		ctx:    ctx,
 		source: s,
 		rng:    rng,
+		start:  offset,
 		offset: offset,
 		end:    offset + size,
 	}, nil
@@ -469,11 +497,13 @@ func (s *generatedSource) callCount() int64 {
 }
 
 type generatedReadCloser struct {
-	ctx    context.Context
-	source *generatedSource
-	rng    *rand.Rand
-	offset int64
-	end    int64
+	ctx       context.Context
+	source    *generatedSource
+	rng       *rand.Rand
+	start     int64
+	offset    int64
+	end       int64
+	closeOnce sync.Once
 }
 
 func (r *generatedReadCloser) Read(buf []byte) (int, error) {
@@ -500,7 +530,14 @@ func (r *generatedReadCloser) Read(buf []byte) (int, error) {
 	return want, nil
 }
 
-func (r *generatedReadCloser) Close() error { return nil }
+func (r *generatedReadCloser) Close() error {
+	r.closeOnce.Do(func() {
+		if r.offset == r.start {
+			r.source.zeroRead.Add(1)
+		}
+	})
+	return nil
+}
 
 type memoryMonitor struct {
 	done          chan struct{}

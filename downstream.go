@@ -16,6 +16,7 @@ type downstream struct {
 	end    int64
 
 	readMu     sync.Mutex
+	notify     chan struct{}
 	stopCancel func() bool
 	err        error
 	cancelled  bool
@@ -56,11 +57,15 @@ func (d *downstream) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		if d.offset == d.end {
+			_, active := c.downstreams[d]
+			needsReconcile := active && !c.useStore
 			d.finished = true
 			c.deactivateDownstreamLocked(d)
 			c.mu.Unlock()
 			c.storageMu.RUnlock()
-			c.requestReconcile()
+			if needsReconcile {
+				c.requestReconcile()
+			}
 			return 0, io.EOF
 		}
 
@@ -98,6 +103,7 @@ func (d *downstream) Read(p []byte) (int, error) {
 			c.mu.Unlock()
 			c.storageMu.RUnlock()
 			select {
+			case <-d.notify:
 			case <-changed:
 			case <-d.ctx.Done():
 				err := d.ctx.Err()
@@ -132,9 +138,14 @@ func (d *downstream) Read(p []byte) (int, error) {
 		if n > 0 && n <= int(want) {
 			d.offset += int64(n)
 		}
+		_, active := c.downstreams[d]
+		needsReconcile := false
 		if d.offset == d.end && storageErr == nil {
 			d.finished = true
 			c.deactivateDownstreamLocked(d)
+			needsReconcile = active && !c.useStore
+		} else if active && storageErr == nil && !c.useStore {
+			needsReconcile = !c.cached.contains(d.offset)
 		}
 		c.mu.Unlock()
 		c.storageMu.RUnlock()
@@ -146,7 +157,9 @@ func (d *downstream) Read(p []byte) (int, error) {
 			}
 			return n, storageErr
 		}
-		c.requestReconcile()
+		if needsReconcile {
+			c.requestReconcile()
+		}
 		return n, nil
 	}
 }
@@ -162,6 +175,8 @@ func (d *downstream) closeWithError(err error) {
 	}
 	c := d.cache
 	c.mu.Lock()
+	_, active := c.downstreams[d]
+	needsReconcile := active && !c.useStore
 	if !d.finished {
 		d.cancelled = true
 		if d.err == nil {
@@ -170,5 +185,7 @@ func (d *downstream) closeWithError(err error) {
 		c.deactivateDownstreamLocked(d)
 	}
 	c.mu.Unlock()
-	c.requestReconcile()
+	if needsReconcile {
+		c.requestReconcile()
+	}
 }

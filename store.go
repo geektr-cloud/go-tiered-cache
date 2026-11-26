@@ -18,7 +18,6 @@ func (c *PassiveCache) maybeStartStoreLocked() {
 
 	c.storeActive = true
 	c.refreshActivityLocked()
-	c.signalLocked()
 	c.wg.Add(1)
 	go c.runStore(c.extentEnd)
 }
@@ -85,7 +84,7 @@ func (c *PassiveCache) runStore(end int64) {
 	}
 	c.useStore = true
 	c.cached = intervalSet{}
-	c.signalLocked()
+	c.signalAllLocked()
 	c.mu.Unlock()
 	c.storageMu.Unlock()
 
@@ -93,7 +92,6 @@ func (c *PassiveCache) runStore(end int64) {
 	if err := c.cache.Reclaim(); err != nil {
 		c.mu.Lock()
 		c.reclaimErr = fmt.Errorf("tiered: reclaim cache: %w", err)
-		c.signalLocked()
 		c.mu.Unlock()
 	}
 	c.requestReconcile()
@@ -111,7 +109,6 @@ func (c *PassiveCache) failStore(err error) {
 		c.storeErr = err
 	}
 	c.storeFailed = true
-	c.signalLocked()
 	c.mu.Unlock()
 }
 
@@ -119,6 +116,5 @@ func (c *PassiveCache) finishStoreActivity() {
 	c.mu.Lock()
 	c.storeActive = false
 	c.refreshActivityLocked()
-	c.signalLocked()
 	c.mu.Unlock()
 }
