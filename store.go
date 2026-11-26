@@ -26,6 +26,18 @@ func (c *PassiveCache) runStore(end int64) {
 	defer c.wg.Done()
 	defer c.finishStoreActivity()
 
+	if handoff, ok := c.store.(CacheHandoff); ok && c.storeShouldContinue() {
+		err := handoff.FinalizeFromCache(c.ctx, c.cache, end)
+		switch {
+		case err == nil:
+			c.commitStore()
+			return
+		case !errors.Is(err, ErrHandoffUnsupported):
+			c.failStore(fmt.Errorf("tiered: finalize store from cache: %w", err))
+			return
+		}
+	}
+
 	buf := make([]byte, c.bufferSize)
 	for offset := int64(0); offset < end; {
 		if !c.storeShouldContinue() {
@@ -73,7 +85,10 @@ func (c *PassiveCache) runStore(end int64) {
 		c.failStore(fmt.Errorf("tiered: finalize store: %w", err))
 		return
 	}
+	c.commitStore()
+}
 
+func (c *PassiveCache) commitStore() {
 	// Exclude in-flight Cache reads while atomically changing the read source.
 	c.storageMu.Lock()
 	c.mu.Lock()

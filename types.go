@@ -24,6 +24,8 @@ var (
 	// ErrTooManyDownstreams indicates that the configured downstream limit has
 	// been reached.
 	ErrTooManyDownstreams = errors.New("tiered: downstream limit reached")
+	// ErrHandoffUnsupported requests the standard copy-based Store handoff.
+	ErrHandoffUnsupported = errors.New("tiered: cache handoff unsupported")
 )
 
 // Extent is the authoritative half-open boundary [0, End) of an object. An
@@ -57,6 +59,23 @@ type Store interface {
 	io.Writer
 	io.ReaderAt
 	Finalize() error
+}
+
+// CacheHandoff is an optional Store capability that finalizes directly from a
+// fully populated Cache. Filesystem adapters can use it for zero-copy handoffs,
+// such as publishing a hard link to the Cache file.
+//
+// FinalizeFromCache is called only after the Cache covers the complete extent
+// [0, end). Success is equivalent to writing the complete Store and calling
+// Finalize: ReadAt must immediately serve the object. The implementation must
+// not reclaim the Cache; PassiveCache switches reads to Store before calling
+// Cache.Reclaim. Returning ErrHandoffUnsupported, possibly wrapped, falls back
+// to the standard copy and Finalize path. Any other error fails the Store
+// handoff, so the implementation must leave the Cache readable.
+//
+// The context is canceled when PassiveCache closes.
+type CacheHandoff interface {
+	FinalizeFromCache(ctx context.Context, cache Cache, end int64) error
 }
 
 // Config configures a PassiveCache. Source and Cache are required. BufferSize

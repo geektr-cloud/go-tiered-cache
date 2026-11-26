@@ -82,6 +82,8 @@ A provider opens a reader for exactly `size` bytes beginning at `offset`. The re
 
 `Store` combines `io.Writer`, `io.ReaderAt`, and `Finalize() error`. Writes form one sequential copy beginning at object offset zero. After every byte is written, `Finalize` must make the complete object readable through `ReadAt`.
 
+A Store may optionally implement `CacheHandoff`. Its `FinalizeFromCache(ctx, cache, end)` is called once the Cache covers the complete extent, allowing filesystem adapters to publish a hard link instead of copying bytes. Success must make Store immediately readable and bypasses both `Write` and `Finalize`; the Cache remains owned by the framework and is reclaimed only after Store takes over. Return `ErrHandoffUnsupported`, possibly wrapped, to use the standard copy path. Any other error retains the Cache, so a failed implementation must leave it readable.
+
 ## Reading, extents, and cancellation
 
 `PassiveCache.ReadSection` returns an `io.ReadCloser` for exactly the requested section. Negative or overflowing ranges return `ErrInvalidRange`; sections outside a known extent return `ErrOutOfRange`. After the requested bytes are consumed, the reader returns `io.EOF`. Validation failures are returned directly, while source and storage failures that occur later are returned by the reader.
@@ -94,7 +96,7 @@ An `Extent` describes the authoritative half-open object boundary `[0, End)`. It
 
 ## Complete-cache Store handoff
 
-Store population starts only after the extent is known and the `Cache` covers all of `[0, End)`. The cache copies those bytes sequentially into `Store`, calls `Finalize`, and then atomically switches subsequent reads to the Store before calling `Cache.Reclaim`. After the switch, Store is the sole read source.
+Store population starts only after the extent is known and the `Cache` covers all of `[0, End)`. By default, the cache copies those bytes sequentially into `Store` and calls `Finalize`. A successful optional `CacheHandoff` replaces that copy with an adapter-specific operation such as a hard link. Both paths then atomically switch subsequent reads to the Store before calling `Cache.Reclaim`. After the switch, Store is the sole read source. For a hard-link handoff, Reclaim removes the original Cache directory entry without copying or duplicating the object data.
 
 Store write or finalization failures before the switch retain the Cache as the read source and do not reclaim it. After the switch there is no fallback to Cache: Store read failures are terminal, and a `Reclaim` failure does not restore Cache reads. `Finalize` does not transfer ownership of external Store resources.
 

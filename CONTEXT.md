@@ -41,8 +41,12 @@ The near-term bytes an active Upstream is expected to produce without opening an
 _Avoid_: Read-ahead, prefetch
 
 **Store**:
-An optional complete copy populated sequentially only after the Cache contains the entire known Extent. Once finalized, it is the sole source for subsequent reads; without a Store, the Cache is never reclaimed by a handoff.
+An optional complete representation populated only after the Cache contains the entire known Extent, either through a sequential copy or a direct Cache Handoff. Once finalized, it is the sole source for subsequent reads; without a Store, the Cache is never reclaimed by a handoff.
 _Avoid_: Cache, backend
+
+**Cache Handoff**:
+An optional Store capability that finalizes directly from a complete Cache, such as by publishing a hard link without copying Object bytes. Unsupported direct handoffs use sequential copying; failures retain a readable Cache.
+_Avoid_: Cache reclamation, partial Store activation
 
 **Stalled Time**:
 The current continuous period in which an instance has no Downstream, Upstream, or Store finalization activity. It does not measure an individual reader's blocked time.
