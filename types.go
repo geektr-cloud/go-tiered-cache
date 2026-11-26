@@ -9,7 +9,7 @@ import (
 const defaultBufferSize = 64 * 1024
 
 var (
-	// ErrClosed is returned when an operation requires an open PassiveCache or
+	// ErrClosed is returned when an operation requires an open cache or
 	// downstream reader.
 	ErrClosed = errors.New("tiered: cache closed")
 	// ErrInvalidRange indicates a negative or overflowing byte range.
@@ -42,6 +42,15 @@ type UpstreamProvider interface {
 	ReadSection(ctx context.Context, offset, size int64, extents chan<- Extent) (io.ReadCloser, error)
 }
 
+// SequentialProvider opens an Object stream starting at offset zero. Open may
+// be called again after an upstream failure or after all readers cancel before
+// EOF. Implementations may report authoritative object extents on extents.
+// Sends on extents must select on ctx.Done because the cache stops receiving
+// while it is closing. A reader must be closable to unblock a pending Read.
+type SequentialProvider interface {
+	Open(ctx context.Context, extents chan<- Extent) (io.ReadCloser, error)
+}
+
 // Cache is random-access storage for cached object bytes. Reclaim releases its
 // storage after a successful Store handoff. Reclaim is never called when no
 // Store is configured or when Store finalization fails.
@@ -68,12 +77,12 @@ type Store interface {
 // FinalizeFromCache is called only after the Cache covers the complete extent
 // [0, end). Success is equivalent to writing the complete Store and calling
 // Finalize: ReadAt must immediately serve the object. The implementation must
-// not reclaim the Cache; PassiveCache switches reads to Store before calling
+// not reclaim the Cache; the cache switches reads to Store before calling
 // Cache.Reclaim. Returning ErrHandoffUnsupported, possibly wrapped, falls back
 // to the standard copy and Finalize path. Any other error fails the Store
 // handoff, so the implementation must leave the Cache readable.
 //
-// The context is canceled when PassiveCache closes.
+// The context is canceled when the owning cache closes.
 type CacheHandoff interface {
 	FinalizeFromCache(ctx context.Context, cache Cache, end int64) error
 }
@@ -89,4 +98,14 @@ type Config struct {
 	Store             Store
 	MaxUpstreams      int
 	MaxDownstreams    int
+}
+
+// SequentialConfig configures a SequentialCache. Source and Cache are required.
+// BufferSize defaults to 64 KiB. A zero MaxDownstreams means unlimited.
+type SequentialConfig struct {
+	BufferSize     int
+	Source         SequentialProvider
+	Cache          Cache
+	Store          Store
+	MaxDownstreams int
 }

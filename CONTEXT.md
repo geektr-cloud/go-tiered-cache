@@ -20,6 +20,10 @@ _Avoid_: Content length, requested range
 A provider of byte streams for requested Object ranges.
 _Avoid_: Origin, remote
 
+**Sequential Source**:
+A provider that opens an Object at its beginning and produces bytes through EOF without arbitrary-range access. It may reopen at the beginning after an incomplete attempt.
+_Avoid_: Range Source, seekable Source
+
 **Upstream**:
 One active byte stream obtained from a Source for a specific Object range.
 _Avoid_: Request, connection
@@ -35,6 +39,14 @@ _Avoid_: Buffer, store
 **Cached Range**:
 A half-open Object range whose bytes are valid and available in the Cache.
 _Avoid_: Downloaded range, buffered range
+
+**Cached Prefix**:
+The continuous Cached Range beginning at Object offset zero in a Sequential Cache.
+_Avoid_: Requested range, read window
+
+**Sequential Cache**:
+A shared caching context in which every reader consumes an Object from its beginning through EOF and readers reuse a Cached Prefix.
+_Avoid_: Passive Cache, range cache
 
 **Predictable Range**:
 The near-term bytes an active Upstream is expected to produce without opening another Upstream. It describes scheduling proximity, not speculative read-ahead.

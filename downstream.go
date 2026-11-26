@@ -8,6 +8,18 @@ import (
 	"sync"
 )
 
+type compatibleSequentialReader struct {
+	io.ReadCloser
+}
+
+func (r *compatibleSequentialReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err == io.ErrUnexpectedEOF {
+		err = io.EOF
+	}
+	return n, err
+}
+
 type downstream struct {
 	cache *PassiveCache
 	ctx   context.Context

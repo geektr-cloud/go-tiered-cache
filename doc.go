@@ -1,4 +1,5 @@
-// Package tiered provides shared, passive caching for byte-range readers of an
-// immutable object. It coalesces upstream range requests, serves readers from a
-// random-access cache, and can hand a complete cache off to sequential storage.
+// Package tiered provides shared, passive caching for readers of an immutable
+// object. PassiveCache coalesces upstream range requests, while SequentialCache
+// shares a stream among readers that start at zero. Both use random-access
+// caching and can hand a complete cache off to sequential storage.
 package tiered

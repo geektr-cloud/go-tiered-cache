@@ -102,6 +102,36 @@ func New(config Config) (*PassiveCache, error) {
 	return c, nil
 }
 
+// Read opens a reader for the complete object, from offset zero through EOF.
+// It is the range-cache counterpart of SequentialCache.Read. If the object's
+// extent is initially unknown, Read discovers it from upstream metadata or the
+// first upstream EOF instead of returning an error for an unknown size.
+func (c *PassiveCache) Read(ctx context.Context) (io.ReadCloser, error) {
+	for {
+		c.storageMu.RLock()
+		c.mu.Lock()
+		known := c.extentKnown
+		end := c.extentEnd
+		c.mu.Unlock()
+		c.storageMu.RUnlock()
+
+		if known {
+			return c.ReadSection(ctx, 0, end)
+		}
+
+		reader, err := c.ReadSection(ctx, 0, maxSequentialReadSize)
+		if errors.Is(err, ErrOutOfRange) {
+			// Another reader discovered the extent between the check above and
+			// ReadSection. Retry with the now-known exact size.
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &compatibleSequentialReader{ReadCloser: reader}, nil
+	}
+}
+
 // ReadSection opens a reader for exactly size bytes at offset. Source and
 // storage failures that occur after validation are returned by the reader.
 // Cancelling ctx or closing the reader cancels only this downstream.
