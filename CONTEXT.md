@@ -1,0 +1,49 @@
+# Tiered Cache
+
+A shared caching context for serving ordered byte-range readers from one immutable object while populating random-access and sequential storage tiers.
+
+## Language
+
+**Object**:
+One immutable, versioned byte sequence identified by a cache instance. A changed source object is a different Object.
+_Avoid_: File, resource
+
+**Fragment**:
+An immutable byte slice associated with an absolute half-open Object range. Ownership of the slice transfers to the cache when the Fragment is emitted.
+_Avoid_: Chunk, packet
+
+**Extent**:
+The authoritative half-open boundary `[0, End)` of an Object. It may initially be unknown and later become known from source metadata or actual end-of-file discovery.
+_Avoid_: Content length, requested range
+
+**Source**:
+A provider of byte streams for requested Object ranges.
+_Avoid_: Origin, remote
+
+**Upstream**:
+One active byte stream obtained from a Source for a specific Object range.
+_Avoid_: Request, connection
+
+**Downstream**:
+One consumer's strictly ordered read over a specific half-open Object range.
+_Avoid_: Client, subscriber
+
+**Cache**:
+The random-access storage containing authoritative cached Object bytes and the source for cache hits until a complete Store takes over. Its storage is reclaimable after that takeover.
+_Avoid_: Buffer, store
+
+**Cached Range**:
+A half-open Object range whose bytes are valid and available in the Cache.
+_Avoid_: Downloaded range, buffered range
+
+**Predictable Range**:
+The near-term bytes an active Upstream is expected to produce without opening another Upstream. It describes scheduling proximity, not speculative read-ahead.
+_Avoid_: Read-ahead, prefetch
+
+**Store**:
+An optional complete copy populated sequentially only after the Cache contains the entire known Extent. Once finalized, it is the sole source for subsequent reads; without a Store, the Cache is never reclaimed by a handoff.
+_Avoid_: Cache, backend
+
+**Stalled Time**:
+The current continuous period in which an instance has no Downstream, Upstream, or Store finalization activity. It does not measure an individual reader's blocked time.
+_Avoid_: Blocked time, read latency
