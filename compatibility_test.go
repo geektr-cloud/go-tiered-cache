@@ -105,6 +105,38 @@ func TestPassiveCacheRead(t *testing.T) {
 	}
 }
 
+func TestPassiveCacheReadReturnsTerminalOutOfRange(t *testing.T) {
+	cache := &terminalOutOfRangeCache{aferoCache: newAferoCache(t)}
+	c, err := New(Config{Source: &staticSource{data: []byte("data")}, Cache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); !errors.Is(err, ErrOutOfRange) {
+			t.Errorf("close error = %v, want ErrOutOfRange", err)
+		}
+	})
+
+	reader, err := c.Read(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAll(t, reader); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("first read error = %v, want terminal ErrOutOfRange", err)
+	}
+	if _, err := c.Read(t.Context()); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("second read error = %v, want terminal ErrOutOfRange", err)
+	}
+}
+
+type terminalOutOfRangeCache struct {
+	*aferoCache
+}
+
+func (c *terminalOutOfRangeCache) WriteAt([]byte, int64) (int, error) {
+	return 0, fmt.Errorf("terminal cache failure: %w", ErrOutOfRange)
+}
+
 func TestPassiveCacheReadSharesUpstream(t *testing.T) {
 	data := bytes.Repeat([]byte("shared-passive-read-"), 100)
 	source := newGatedSource(data)

@@ -121,9 +121,14 @@ func (c *PassiveCache) Read(ctx context.Context) (io.ReadCloser, error) {
 
 		reader, err := c.ReadSection(ctx, 0, maxSequentialReadSize)
 		if errors.Is(err, ErrOutOfRange) {
-			// Another reader discovered the extent between the check above and
-			// ReadSection. Retry with the now-known exact size.
-			continue
+			c.mu.Lock()
+			known = c.extentKnown
+			c.mu.Unlock()
+			if known {
+				// Another reader discovered the extent between the check above and
+				// ReadSection. Retry with the now-known exact size.
+				continue
+			}
 		}
 		if err != nil {
 			return nil, err

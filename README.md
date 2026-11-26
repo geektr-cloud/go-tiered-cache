@@ -14,9 +14,11 @@ Create one `PassiveCache` or `SequentialCache` for each immutable object or obje
 go get github.com/geektr-cloud/go-tiered-cache
 ```
 
+The module targets Go 1.25. Core and production adapters use only the standard library; `x/net/http2` is used only by the external integration test.
+
 ## Usage
 
-The application supplies the adapters; this package does not include concrete source, cache, or store implementations.
+The core package defines the adapter interfaces. The `adapters/http` and `adapters/fs` subpackages provide HTTP sources and filesystem storage; applications can also supply their own implementations.
 
 ```go
 package example
@@ -59,7 +61,55 @@ func copyRange(
 
 For whole-object reads, both cache types expose `Read(ctx) (io.ReadCloser, error)`. Each call returns an independent reader from offset zero through EOF; there is deliberately no offset or size parameter. For a source that can only open at the beginning of the object, use `NewSequential` with a `SequentialProvider`. A range-capable `UpstreamProvider` can also be used with `NewSequential` by wrapping it with `SequentialFromRanges`; this is a one-way adaptation and does not add range capability to sequential-only sources.
 
-## Configuration and adapters
+## Example: Debian CD proxy
+
+[`example/webcache`](example/webcache) is a minimal HTTP proxy for versioned Debian CD images. It combines the HTTP source, filesystem Cache/Store, and SequentialCache:
+
+```sh
+go run ./example/webcache -listen :8080 -root /tmp/webcache-data
+curl -o debian.iso \
+  http://localhost:8080/debian-cd/current/amd64/iso-cd/debian-13.2.0-amd64-netinst.iso
+```
+
+The example is GET-only and intentionally omits eviction, restart recovery, cache validation, and multi-node coordination.
+
+## HTTP sources
+
+`adapters/http` constructs an `Upstream` that implements both `UpstreamProvider` and `SequentialProvider`:
+
+```go
+source, err := httpadapter.NewUpstreamFromURL(
+	objectURL,
+	httpadapter.WithClient(client),
+)
+```
+
+`WithTransport` injects a `http.RoundTripper`; when combined with `WithClient`, it copies the client before replacing its transport. `WithHeader` supplies cloned default request headers. Conditional and hop-by-hop headers are stripped from subsequent object requests. Requests use caller contexts for cancellation and always send `Accept-Encoding: identity`, so transparent compression cannot invalidate byte offsets.
+
+`RangeSupport` reports unknown, supported, or unsupported. A URL upstream starts unknown and learns from `Accept-Ranges: bytes` or a valid 206 response. `Open` always uses a plain GET for sequential operation. `ReadSection` uses Range requests and rejects ignored, malformed, or mismatched responses. Servers may return only part of a requested range: the adapter transparently requests subsequent fragments until the section is complete or EOF is established. A fragment that ends before its declared Content-Range fails with `io.ErrUnexpectedEOF` instead of being mistaken for object EOF.
+
+`NewUpstreamFromResponse` reuses an already-received 200 response, or a compatible 206 response, before making new requests. It takes ownership of the response body. A compatible body can be consumed without a request URL; later requests require `resp.Request.URL`. Call `Upstream.Close` to release a pending body that was never handed to a cache reader.
+
+## Filesystem storage
+
+`adapters/fs` provides per-object storage:
+
+```go
+cache, err := fsadapter.NewCache(cachePath)
+if err != nil {
+	return err
+}
+store, err := fsadapter.NewStore(storePath)
+if err != nil {
+	return errors.Join(err, cache.Close())
+}
+```
+
+The parent directories must already exist, and Cache and Store must use different paths. `Cache` implements concurrent `ReadAt`, `WriteAt`, and retryable `Reclaim`. `Store` writes a temporary file in the destination directory and atomically renames it during `Finalize`. Both constructors probe hard-link support. When both paths support it and are on the same filesystem, `Store.FinalizeFromCache` publishes the Cache as a hard link without copying; otherwise the core falls back to its normal copy path. If the cache path has been removed but its open file remains readable, direct handoff also falls back to copying through that descriptor.
+
+`WithSync(true)` syncs file contents at the adapter boundaries, but does not sync the containing directory. The tiered cache never closes these adapters: after closing the tiered cache, call `Cache.Close` and `Store.Close`. Closing a Store does not remove a published object.
+
+## Configuration and core interfaces
 
 `New` requires `Config.Source` and `Config.Cache`; negative sizes, windows, or limits are rejected. `NewSequential` similarly requires `SequentialConfig.Source` and `SequentialConfig.Cache`.
 
@@ -123,15 +173,49 @@ Store write or finalization failures before the switch retain the Cache as the r
 
 `StalledTime` on either cache type returns zero while any downstream, upstream, or Store finalization is active. Otherwise it returns the current continuous period without that activity. It is not an individual reader's blocked time.
 
-## Test
+## Testing
+
+Run the ordinary and race-enabled suites:
 
 ```sh
 go test ./...
 go test -race ./...
 ```
 
-Run the benchmark with:
+Run benchmarks with:
 
 ```sh
 go test -bench=. -benchmem ./...
 ```
+
+### External h2c and filesystem integration
+
+This opt-in test uses a real Caddy file server and filesystem. Create a random object, start Caddy with h2c enabled, then set both environment variables:
+
+```sh
+dd if=/dev/urandom of=/mnt/go-tiered-cache/object.bin bs=8M count=128
+caddy run --config /tmp/Caddyfile-tiered --adapter caddyfile
+
+TIERED_TEST_FS_ROOT=/mnt/go-tiered-cache \
+TIERED_TEST_H2C_URL=http://127.0.0.1:18080/object.bin \
+go test -run '^TestH2CFilesystemIntegration$' -v ./adapters/http
+```
+
+The Caddyfile must explicitly enable h2c; the exact listener address is configurable:
+
+```caddyfile
+{
+	admin off
+	auto_https off
+	servers 127.0.0.1:18080 {
+		protocols h1 h2c
+	}
+}
+
+http://127.0.0.1:18080 {
+	root * /mnt/go-tiered-cache
+	file_server
+}
+```
+
+The test forces HTTP/2 prior knowledge through `golang.org/x/net/http2`, checks every response protocol, runs 16 concurrent whole-object readers with SHA-256 verification, waits for Store handoff, and verifies a direct hard link by inode identity and readability after Cache reclamation. The object must be directly under the Caddy root. The test never removes that input object.
