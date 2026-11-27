@@ -338,58 +338,31 @@ func (u *Upstream) openSection(ctx context.Context, offset, size int64, extents 
 	if err != nil {
 		return nil, err
 	}
-	body := resp.Body
-	if body == nil {
-		body = nethttp.NoBody
+	transition, err := u.transitionRangeResponse(resp, offset, requestedEnd)
+	if err != nil {
+		return nil, err
+	}
+	if transition.fragment != nil {
+		if transition.extentKnown {
+			sendExtent(ctx, extents, transition.extent)
+		}
+		fragment := transition.fragment
+		return newRangeReader(u, ctx, extents, offset, requestedEnd, fragment.contentRange, fragment.body), nil
 	}
 
-	switch resp.StatusCode {
-	case nethttp.StatusPartialContent:
-		u.markSupported()
-		parsed, validateErr := u.validateRangeFragment(resp, offset, requestedEnd)
-		if validateErr != nil {
-			closeResponseBody(body)
-			return nil, validateErr
-		}
-		if parsed.totalKnown {
-			sendExtent(ctx, extents, tiered.Extent{End: parsed.total})
-		}
-		return newRangeReader(u, ctx, extents, offset, requestedEnd, parsed, body), nil
-
-	case nethttp.StatusOK:
-		u.markUnsupported()
-		closeResponseBody(body)
-		return nil, fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: server ignored Range and returned 200: %w", u.target, offset, requestedEnd, ErrRangeUnsupported)
-
-	case nethttp.StatusRequestedRangeNotSatisfiable:
-		u.markSupported()
-		contentRangeHeader := strings.TrimSpace(resp.Header.Get("Content-Range"))
-		parsed, parseErr := parseContentRange(contentRangeHeader)
-		validExtent := parseErr == nil && parsed.unsatisfied && parsed.totalKnown
-		closeResponseBody(body)
-		if validExtent && parsed.total == 0 && offset == 0 {
-			sendExtent(ctx, extents, tiered.Extent{End: parsed.total})
-			return emptyReader{}, nil
-		}
-		if contentRangeHeader == "" && offset == 0 {
-			// A range request starting at zero is unsatisfiable only when the
-			// object itself is empty.
+	if transition.extentKnown {
+		sendExtent(ctx, extents, transition.extent)
+	}
+	if offset == 0 && (!transition.extentKnown || transition.extent.End == 0) {
+		// A range request starting at zero is unsatisfiable only when the
+		// object itself is empty. A missing Content-Range cannot establish a
+		// nonzero extent for this special case.
+		if !transition.extentKnown {
 			sendExtent(ctx, extents, tiered.Extent{End: 0})
-			return emptyReader{}, nil
 		}
-		if validExtent {
-			sendExtent(ctx, extents, tiered.Extent{End: parsed.total})
-		}
-		return nil, fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: not satisfiable: %w", u.target, offset, requestedEnd, tiered.ErrOutOfRange)
-
-	default:
-		closeResponseBody(body)
-		return nil, &HTTPStatusError{
-			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			URL:        u.target.String(),
-		}
+		return emptyReader{}, nil
 	}
+	return nil, fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: not satisfiable: %w", u.target, offset, requestedEnd, tiered.ErrOutOfRange)
 }
 
 func (u *Upstream) doRangeRequest(ctx context.Context, start, end int64) (*nethttp.Response, error) {

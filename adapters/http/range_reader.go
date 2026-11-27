@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	nethttp "net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -160,33 +158,26 @@ func (r *rangeReader) openNext() error {
 	if err != nil {
 		return err
 	}
-	body := resp.Body
-	if body == nil {
-		body = nethttp.NoBody
+	transition, err := r.upstream.transitionRangeResponse(resp, r.offset, r.requestedEnd)
+	if err != nil {
+		return err
 	}
-
-	switch resp.StatusCode {
-	case nethttp.StatusPartialContent:
-		r.upstream.markSupported()
-		parsed, validateErr := r.upstream.validateRangeFragment(resp, r.offset, r.requestedEnd)
-		if validateErr != nil {
-			closeResponseBody(body)
-			return validateErr
-		}
+	if fragment := transition.fragment; fragment != nil {
+		parsed := fragment.contentRange
 		if r.totalKnown && parsed.totalKnown && parsed.total != r.total {
-			closeResponseBody(body)
+			closeResponseBody(fragment.body)
 			return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: total changed from %d to %d: %w", r.upstream.target, r.offset, r.requestedEnd, r.total, parsed.total, tiered.ErrExtentConflict)
 		}
 		if r.totalKnown && parsed.end >= r.total {
-			closeResponseBody(body)
+			closeResponseBody(fragment.body)
 			return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: fragment exceeds known total %d: %w", r.upstream.target, r.offset, r.requestedEnd, r.total, tiered.ErrExtentConflict)
 		}
-		if parsed.totalKnown {
-			r.total = parsed.total
+		if transition.extentKnown {
+			r.total = transition.extent.End
 			r.totalKnown = true
-			sendExtent(r.ctx, r.extents, tiered.Extent{End: parsed.total})
+			sendExtent(r.ctx, r.extents, transition.extent)
 		}
-		current := newBodyReader(r.ctx, body)
+		current := newBodyReader(r.ctx, fragment.body)
 		r.mu.Lock()
 		if r.closed.Load() {
 			r.mu.Unlock()
@@ -201,59 +192,31 @@ func (r *rangeReader) openNext() error {
 			r.atEOF = true
 		}
 		return nil
+	}
 
-	case nethttp.StatusRequestedRangeNotSatisfiable:
-		r.upstream.markSupported()
-		contentRangeHeader := strings.TrimSpace(resp.Header.Get("Content-Range"))
-		if contentRangeHeader == "" {
-			closeResponseBody(body)
-			if r.totalKnown && r.total != r.offset {
-				return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: 416 without Content-Range conflicts with known total %d: %w", r.upstream.target, r.offset, r.requestedEnd, r.total, tiered.ErrExtentConflict)
-			}
-			r.total = r.offset
-			r.totalKnown = true
-			r.atEOF = true
-			sendExtent(r.ctx, r.extents, tiered.Extent{End: r.offset})
-			return nil
+	if !transition.extentKnown {
+		if r.totalKnown && r.total != r.offset {
+			return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: 416 without Content-Range conflicts with known total %d: %w", r.upstream.target, r.offset, r.requestedEnd, r.total, tiered.ErrExtentConflict)
 		}
-
-		parsed, parseErr := parseContentRange(contentRangeHeader)
-		if parseErr != nil {
-			closeResponseBody(body)
-			return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: %w", r.upstream.target, r.offset, r.requestedEnd, parseErr)
-		}
-		if !parsed.unsatisfied {
-			closeResponseBody(body)
-			return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: 416 Content-Range %q is not unsatisfied: %w", r.upstream.target, r.offset, r.requestedEnd, contentRangeHeader, ErrInvalidContentRange)
-		}
-		if parsed.total != r.offset {
-			closeResponseBody(body)
-			return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: 416 total %d does not match next offset %d: %w", r.upstream.target, r.offset, r.requestedEnd, parsed.total, r.offset, ErrInvalidContentRange)
-		}
-		if r.totalKnown && parsed.total != r.total {
-			closeResponseBody(body)
-			return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: total changed from %d to %d: %w", r.upstream.target, r.offset, r.requestedEnd, r.total, parsed.total, tiered.ErrExtentConflict)
-		}
-		closeResponseBody(body)
-		r.total = parsed.total
+		r.total = r.offset
 		r.totalKnown = true
 		r.atEOF = true
-		sendExtent(r.ctx, r.extents, tiered.Extent{End: parsed.total})
+		sendExtent(r.ctx, r.extents, tiered.Extent{End: r.offset})
 		return nil
-
-	case nethttp.StatusOK:
-		r.upstream.markUnsupported()
-		closeResponseBody(body)
-		return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: server ignored Range and returned 200: %w", r.upstream.target, r.offset, r.requestedEnd, ErrRangeUnsupported)
-
-	default:
-		closeResponseBody(body)
-		return &HTTPStatusError{
-			StatusCode: resp.StatusCode,
-			Status:     resp.Status,
-			URL:        targetString(r.upstream.target),
-		}
 	}
+
+	total := transition.extent.End
+	if total != r.offset {
+		return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: 416 total %d does not match next offset %d: %w", r.upstream.target, r.offset, r.requestedEnd, total, r.offset, ErrInvalidContentRange)
+	}
+	if r.totalKnown && total != r.total {
+		return fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: total changed from %d to %d: %w", r.upstream.target, r.offset, r.requestedEnd, r.total, total, tiered.ErrExtentConflict)
+	}
+	r.total = total
+	r.totalKnown = true
+	r.atEOF = true
+	sendExtent(r.ctx, r.extents, transition.extent)
+	return nil
 }
 
 func (r *rangeReader) Close() error {

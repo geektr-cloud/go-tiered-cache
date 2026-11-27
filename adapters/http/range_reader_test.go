@@ -255,6 +255,45 @@ func TestInitial416WithoutContentRange(t *testing.T) {
 	})
 }
 
+func TestInitialInvalid416ContentRange(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		contentRange string
+	}{
+		{name: "malformed", contentRange: "not-a-range"},
+		{name: "not unsatisfied", contentRange: "bytes 0-1/10"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := newTrackingBody("")
+			transport := roundTripFunc(func(req *nethttp.Request) (*nethttp.Response, error) {
+				header := nethttp.Header{"Content-Range": {test.contentRange}}
+				return testResponseWithRequest(req, nethttp.StatusRequestedRangeNotSatisfiable, header, body, 0), nil
+			})
+			u, err := NewUpstreamFromURL("http://example.test/object", WithTransport(transport))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			extents := make(chan tiered.Extent, 1)
+			_, err = u.ReadSection(t.Context(), 0, 5, extents)
+			if !errors.Is(err, ErrInvalidContentRange) {
+				t.Fatalf("error = %v, want ErrInvalidContentRange", err)
+			}
+			if errors.Is(err, tiered.ErrOutOfRange) {
+				t.Fatalf("error = %v, must not be ErrOutOfRange", err)
+			}
+			select {
+			case extent := <-extents:
+				t.Fatalf("unexpected extent %+v", extent)
+			default:
+			}
+			if !body.isClosed() || body.closeCount() != 1 {
+				t.Fatalf("body closed=%v closes=%d, want exactly one close", body.isClosed(), body.closeCount())
+			}
+		})
+	}
+}
+
 func TestContinuation416TotalMismatch(t *testing.T) {
 	var calls atomic.Int32
 	transport := roundTripFunc(func(req *nethttp.Request) (*nethttp.Response, error) {
