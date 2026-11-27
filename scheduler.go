@@ -8,6 +8,104 @@ import (
 	"sync"
 )
 
+// scheduler owns PassiveCache planning, reconcile triggering, and downstream
+// notification policy. The cache retains all shared object state and locks.
+type scheduler struct {
+	cache *PassiveCache
+
+	reconcileCh chan struct{}
+	changed     chan struct{}
+	reconcileMu sync.Mutex
+}
+
+func newScheduler(cache *PassiveCache) *scheduler {
+	return &scheduler{
+		cache:       cache,
+		reconcileCh: make(chan struct{}, 1),
+		changed:     make(chan struct{}),
+	}
+}
+
+// requestReconcile coalesces requests without blocking an I/O or read path.
+func (s *scheduler) requestReconcile() {
+	select {
+	case s.reconcileCh <- struct{}{}:
+	default:
+	}
+}
+
+// downstreamStoppedLocked reports an active downstream leaving the working
+// set. The caller holds cache.mu.
+func (s *scheduler) downstreamStoppedLocked(active bool) {
+	if active && !s.cache.useStore {
+		s.requestReconcile()
+	}
+}
+
+// downstreamAdvancedLocked reports a successful read that may have reached a
+// cache gap. The caller holds cache.mu.
+func (s *scheduler) downstreamAdvancedLocked(d *downstream, active bool) {
+	if active && !s.cache.useStore && !s.cache.cached.contains(d.offset) {
+		s.requestReconcile()
+	}
+}
+
+// upstreamFragment reports bytes accepted from one upstream. Reconcile
+// progress remains per-upstream, so concurrent upstreams need no shared lock.
+func (s *scheduler) upstreamFragment(u *upstream, n int) {
+	quantum := max(int64(s.cache.bufferSize), s.cache.predictableWindow)
+	if int64(n) >= quantum-u.reconcilePending {
+		u.reconcilePending = 0
+		s.requestReconcile()
+	} else {
+		u.reconcilePending += int64(n)
+	}
+}
+
+func (s *scheduler) loop() {
+	c := s.cache
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-s.reconcileCh:
+			s.reconcile()
+		}
+	}
+}
+
+func (s *scheduler) wait() {
+	s.reconcileMu.Lock()
+	s.reconcileMu.Unlock()
+}
+
+// signalAllLocked wakes all waiters and installs the next generation channel.
+// The caller holds cache.mu.
+func (s *scheduler) signalAllLocked() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+// signalDownstreamLocked wakes one downstream without blocking. The caller
+// holds cache.mu.
+func (s *scheduler) signalDownstreamLocked(d *downstream) {
+	select {
+	case d.notify <- struct{}{}:
+	default:
+	}
+}
+
+// signalFragmentLocked wakes only downstreams positioned in the new fragment.
+// The caller holds cache.mu.
+func (s *scheduler) signalFragmentLocked(start, end int64) {
+	for d := range s.cache.downstreams {
+		if d.offset >= start && d.offset < end {
+			s.signalDownstreamLocked(d)
+		}
+	}
+}
+
 type upstream struct {
 	cache  *PassiveCache
 	reader io.ReadCloser
@@ -36,9 +134,10 @@ type upstreamPlan struct {
 	end   int64
 }
 
-func (c *PassiveCache) reconcile() {
-	c.reconcileMu.Lock()
-	defer c.reconcileMu.Unlock()
+func (s *scheduler) reconcile() {
+	c := s.cache
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
 
 	for {
 		c.mu.Lock()
@@ -47,7 +146,7 @@ func (c *PassiveCache) reconcile() {
 			return
 		}
 
-		removed := c.pruneUpstreamsLocked()
+		removed := s.pruneUpstreamsLocked()
 		if len(removed) > 0 {
 			c.mu.Unlock()
 			for _, u := range removed {
@@ -60,7 +159,7 @@ func (c *PassiveCache) reconcile() {
 			return
 		}
 
-		plan, ok := c.nextUpstreamPlanLocked()
+		plan, ok := s.nextUpstreamPlanLocked()
 		if !ok {
 			c.mu.Unlock()
 			return
@@ -69,15 +168,15 @@ func (c *PassiveCache) reconcile() {
 
 		u, err := c.openUpstream(plan)
 		if err != nil {
-			c.failUpstreamPlan(plan, err)
+			s.failUpstreamPlan(plan, err)
 			continue
 		}
 
 		c.mu.Lock()
-		if c.closed || c.terminalErr != nil || c.useStore || c.storeActive || !c.planStillNeededLocked(plan) {
+		if c.closed || c.terminalErr != nil || c.useStore || c.storeActive || !s.planStillNeededLocked(plan) {
 			c.mu.Unlock()
 			u.destroy()
-			if c.isStopped() {
+			if s.isStopped() {
 				return
 			}
 			continue
@@ -116,7 +215,8 @@ func (c *PassiveCache) openUpstream(plan upstreamPlan) (*upstream, error) {
 	}, nil
 }
 
-func (c *PassiveCache) pruneUpstreamsLocked() []*upstream {
+func (s *scheduler) pruneUpstreamsLocked() []*upstream {
+	c := s.cache
 	required := intervalSet{}
 	for d := range c.downstreams {
 		end := d.end
@@ -156,7 +256,8 @@ func (c *PassiveCache) pruneUpstreamsLocked() []*upstream {
 	return removed
 }
 
-func (c *PassiveCache) nextUpstreamPlanLocked() (upstreamPlan, bool) {
+func (s *scheduler) nextUpstreamPlanLocked() (upstreamPlan, bool) {
+	c := s.cache
 	downstreams := make([]*downstream, 0, len(c.downstreams))
 	for d := range c.downstreams {
 		downstreams = append(downstreams, d)
@@ -192,7 +293,7 @@ func (c *PassiveCache) nextUpstreamPlanLocked() (upstreamPlan, bool) {
 			continue
 		}
 
-		if c.coveredByPredictableLocked(d.offset) {
+		if s.coveredByPredictableLocked(d.offset) {
 			continue
 		}
 
@@ -222,18 +323,19 @@ func (c *PassiveCache) nextUpstreamPlanLocked() (upstreamPlan, bool) {
 		if changed {
 			// Restart after changing the downstream set so limits and activity are
 			// evaluated against one consistent snapshot.
-			c.requestReconcile()
+			s.requestReconcile()
 			return upstreamPlan{}, false
 		}
 		return plan, true
 	}
 	if changed {
-		c.requestReconcile()
+		s.requestReconcile()
 	}
 	return upstreamPlan{}, false
 }
 
-func (c *PassiveCache) coveredByPredictableLocked(offset int64) bool {
+func (s *scheduler) coveredByPredictableLocked(offset int64) bool {
+	c := s.cache
 	for u := range c.upstreams {
 		if u.destroyed || offset < u.offset || offset >= u.end {
 			continue
@@ -255,7 +357,8 @@ func (c *PassiveCache) coveredByPredictableLocked(offset int64) bool {
 	return false
 }
 
-func (c *PassiveCache) planStillNeededLocked(plan upstreamPlan) bool {
+func (s *scheduler) planStillNeededLocked(plan upstreamPlan) bool {
+	c := s.cache
 	for d := range c.downstreams {
 		end := min(d.end, plan.end)
 		if c.extentKnown {
@@ -269,7 +372,8 @@ func (c *PassiveCache) planStillNeededLocked(plan upstreamPlan) bool {
 	return false
 }
 
-func (c *PassiveCache) failUpstreamPlan(plan upstreamPlan, err error) {
+func (s *scheduler) failUpstreamPlan(plan upstreamPlan, err error) {
+	c := s.cache
 	c.mu.Lock()
 	for d := range c.downstreams {
 		start := max(d.offset, plan.start)
@@ -281,7 +385,8 @@ func (c *PassiveCache) failUpstreamPlan(plan upstreamPlan, err error) {
 	c.mu.Unlock()
 }
 
-func (c *PassiveCache) isStopped() bool {
+func (s *scheduler) isStopped() bool {
+	c := s.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.closed || c.terminalErr != nil

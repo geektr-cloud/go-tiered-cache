@@ -35,7 +35,7 @@ func (c *PassiveCache) runStore(end int64) {
 		c.mu.Unlock()
 	}
 	if result.committed {
-		c.requestReconcile()
+		c.scheduler.requestReconcile()
 	}
 }
 
@@ -51,7 +51,7 @@ func (c *PassiveCache) commitStoreHandoff() bool {
 	}
 	c.useStore = true
 	c.cached = intervalSet{}
-	c.signalAllLocked()
+	c.scheduler.signalAllLocked()
 	c.mu.Unlock()
 	c.storageMu.Unlock()
 	return true

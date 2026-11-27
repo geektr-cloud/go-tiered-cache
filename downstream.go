@@ -70,14 +70,11 @@ func (d *downstream) Read(p []byte) (int, error) {
 		}
 		if d.offset == d.end {
 			_, active := c.downstreams[d]
-			needsReconcile := active && !c.useStore
 			d.finished = true
 			c.deactivateDownstreamLocked(d)
+			c.scheduler.downstreamStoppedLocked(active)
 			c.mu.Unlock()
 			c.storageMu.RUnlock()
-			if needsReconcile {
-				c.requestReconcile()
-			}
 			return 0, io.EOF
 		}
 
@@ -111,7 +108,7 @@ func (d *downstream) Read(p []byte) (int, error) {
 				c.storageMu.RUnlock()
 				return 0, err
 			}
-			changed := c.changed
+			changed := c.scheduler.changed
 			c.mu.Unlock()
 			c.storageMu.RUnlock()
 			select {
@@ -151,13 +148,12 @@ func (d *downstream) Read(p []byte) (int, error) {
 			d.offset += int64(n)
 		}
 		_, active := c.downstreams[d]
-		needsReconcile := false
 		if d.offset == d.end && storageErr == nil {
 			d.finished = true
 			c.deactivateDownstreamLocked(d)
-			needsReconcile = active && !c.useStore
-		} else if active && storageErr == nil && !c.useStore {
-			needsReconcile = !c.cached.contains(d.offset)
+			c.scheduler.downstreamStoppedLocked(active)
+		} else if storageErr == nil {
+			c.scheduler.downstreamAdvancedLocked(d, active)
 		}
 		c.mu.Unlock()
 		c.storageMu.RUnlock()
@@ -168,9 +164,6 @@ func (d *downstream) Read(p []byte) (int, error) {
 				return 0, storageErr
 			}
 			return n, storageErr
-		}
-		if needsReconcile {
-			c.requestReconcile()
 		}
 		return n, nil
 	}
@@ -188,7 +181,7 @@ func (d *downstream) closeWithError(err error) {
 	c := d.cache
 	c.mu.Lock()
 	_, active := c.downstreams[d]
-	needsReconcile := active && !c.useStore
+	c.scheduler.downstreamStoppedLocked(active)
 	if !d.finished {
 		d.cancelled = true
 		if d.err == nil {
@@ -197,7 +190,4 @@ func (d *downstream) closeWithError(err error) {
 		c.deactivateDownstreamLocked(d)
 	}
 	c.mu.Unlock()
-	if needsReconcile {
-		c.requestReconcile()
-	}
 }

@@ -25,10 +25,10 @@ type PassiveCache struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	extents     chan Extent
-	reconcileCh chan struct{}
-	changed     chan struct{}
-	closeDone   chan struct{}
+	extents   chan Extent
+	closeDone chan struct{}
+
+	scheduler *scheduler
 
 	mu          sync.Mutex
 	closed      bool
@@ -47,11 +47,10 @@ type PassiveCache struct {
 	wasActive   bool
 	lastActive  time.Time
 
-	storageMu   sync.RWMutex
-	reconcileMu sync.Mutex
-	wg          sync.WaitGroup
-	closeOnce   sync.Once
-	closeErr    error
+	storageMu sync.RWMutex
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // New constructs and starts a PassiveCache.
@@ -88,16 +87,15 @@ func New(config Config) (*PassiveCache, error) {
 		cancel:            cancel,
 		done:              make(chan struct{}),
 		extents:           make(chan Extent, 16),
-		reconcileCh:       make(chan struct{}, 1),
-		changed:           make(chan struct{}),
 		closeDone:         make(chan struct{}),
 		upstreams:         make(map[*upstream]struct{}),
 		downstreams:       make(map[*downstream]struct{}),
 		lastActive:        time.Now(),
 	}
 
+	c.scheduler = newScheduler(c)
 	c.wg.Add(2)
-	go c.schedulerLoop()
+	go c.scheduler.loop()
 	go c.extentLoop()
 	return c, nil
 }
@@ -193,7 +191,7 @@ func (c *PassiveCache) ReadSection(ctx context.Context, offset, size int64) (io.
 
 	// Source I/O belongs to the scheduler. In particular, a slow provider must
 	// not make ReadSection unresponsive to cancellation of this downstream.
-	c.requestReconcile()
+	c.scheduler.requestReconcile()
 	return d, nil
 }
 
@@ -231,7 +229,7 @@ func (c *PassiveCache) Close() error {
 		}
 		clear(c.downstreams)
 		c.refreshActivityLocked()
-		c.signalAllLocked()
+		c.scheduler.signalAllLocked()
 		c.mu.Unlock()
 
 		for _, u := range readers {
@@ -240,8 +238,7 @@ func (c *PassiveCache) Close() error {
 
 		// A provider invocation may have started before cancellation. Waiting for
 		// the reconciliation lock prevents it from adding work after the wait.
-		c.reconcileMu.Lock()
-		c.reconcileMu.Unlock()
+		c.scheduler.wait()
 		c.wg.Wait()
 
 		c.mu.Lock()
@@ -253,18 +250,6 @@ func (c *PassiveCache) Close() error {
 	return c.closeErr
 }
 
-func (c *PassiveCache) schedulerLoop() {
-	defer c.wg.Done()
-	for {
-		select {
-		case <-c.done:
-			return
-		case <-c.reconcileCh:
-			c.reconcile()
-		}
-	}
-}
-
 func (c *PassiveCache) extentLoop() {
 	defer c.wg.Done()
 	for {
@@ -274,13 +259,6 @@ func (c *PassiveCache) extentLoop() {
 		case extent := <-c.extents:
 			c.setExtent(extent)
 		}
-	}
-}
-
-func (c *PassiveCache) requestReconcile() {
-	select {
-	case c.reconcileCh <- struct{}{}:
-	default:
 	}
 }
 
@@ -313,30 +291,10 @@ func (c *PassiveCache) setExtent(extent Extent) {
 
 	c.extentKnown = true
 	c.extentEnd = extent.End
-	c.signalAllLocked()
+	c.scheduler.signalAllLocked()
 	c.maybeStartStoreLocked()
 	c.mu.Unlock()
-	c.requestReconcile()
-}
-
-func (c *PassiveCache) signalAllLocked() {
-	close(c.changed)
-	c.changed = make(chan struct{})
-}
-
-func (c *PassiveCache) signalDownstreamLocked(d *downstream) {
-	select {
-	case d.notify <- struct{}{}:
-	default:
-	}
-}
-
-func (c *PassiveCache) signalFragmentLocked(start, end int64) {
-	for d := range c.downstreams {
-		if d.offset >= start && d.offset < end {
-			c.signalDownstreamLocked(d)
-		}
-	}
+	c.scheduler.requestReconcile()
 }
 
 func (c *PassiveCache) refreshActivityLocked() {
@@ -365,7 +323,7 @@ func (c *PassiveCache) deactivateDownstreamLocked(d *downstream) {
 		c.refreshActivityLocked()
 	}
 	c.stopDownstreamCancelLocked(d)
-	c.signalDownstreamLocked(d)
+	c.scheduler.signalDownstreamLocked(d)
 }
 
 func (c *PassiveCache) failDownstreamLocked(d *downstream, err error) {
@@ -402,7 +360,7 @@ func (c *PassiveCache) terminate(err error) {
 	}
 	clear(c.downstreams)
 	c.refreshActivityLocked()
-	c.signalAllLocked()
+	c.scheduler.signalAllLocked()
 	c.mu.Unlock()
 
 	for _, u := range readers {

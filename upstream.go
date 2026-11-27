@@ -40,13 +40,7 @@ func (c *PassiveCache) runUpstream(u *upstream) {
 				return
 			}
 			emptyReads = 0
-			quantum := max(int64(c.bufferSize), c.predictableWindow)
-			if int64(n) >= quantum-u.reconcilePending {
-				u.reconcilePending = 0
-				c.requestReconcile()
-			} else {
-				u.reconcilePending += int64(n)
-			}
+			c.scheduler.upstreamFragment(u, n)
 		} else if readErr == nil {
 			emptyReads++
 			if emptyReads >= maxConsecutiveEmptyReads {
@@ -127,7 +121,7 @@ func (c *PassiveCache) processFragment(u *upstream, start int64, n int, buf []by
 	}
 	c.cached.add(start, end)
 	u.offset = end
-	c.signalFragmentLocked(start, end)
+	c.scheduler.signalFragmentLocked(start, end)
 	c.maybeStartStoreLocked()
 	c.mu.Unlock()
 	c.storageMu.Unlock()
@@ -157,7 +151,7 @@ func (c *PassiveCache) discoverExtent(end int64) bool {
 	}
 	c.extentKnown = true
 	c.extentEnd = end
-	c.signalAllLocked()
+	c.scheduler.signalAllLocked()
 	c.maybeStartStoreLocked()
 	c.mu.Unlock()
 	return true
@@ -170,7 +164,7 @@ func (c *PassiveCache) finishUpstream(u *upstream) {
 		c.refreshActivityLocked()
 	}
 	c.mu.Unlock()
-	c.requestReconcile()
+	c.scheduler.requestReconcile()
 }
 
 func (c *PassiveCache) failUpstream(u *upstream, readErr error) {
@@ -194,5 +188,5 @@ func (c *PassiveCache) failUpstream(u *upstream, readErr error) {
 		}
 	}
 	c.mu.Unlock()
-	c.requestReconcile()
+	c.scheduler.requestReconcile()
 }
