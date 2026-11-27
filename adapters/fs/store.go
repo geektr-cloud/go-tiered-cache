@@ -19,14 +19,9 @@ type Store struct {
 	sync     bool
 	hardLink bool
 
-	mu        sync.RWMutex
-	writeFile *os.File
-	readFile  *os.File
-	tempPath  string
-	written   int64
-	finalized bool
-	closed    bool
-	published bool
+	mu          sync.RWMutex
+	publication storePublication
+	closed      bool
 }
 
 var (
@@ -48,7 +43,7 @@ func NewStore(path string, opts ...Option) (*Store, error) {
 		sync:     options.sync,
 		hardLink: probeHardLink(filepath.Dir(path)),
 	}
-	if err := store.createTempLocked(); err != nil {
+	if err := store.publication.createTemp(path); err != nil {
 		return nil, err
 	}
 	return store, nil
@@ -70,14 +65,14 @@ func (s *Store) HardLinkSupported() bool {
 func (s *Store) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.writeFile == nil {
+	if s.closed {
 		return 0, fmt.Errorf("fs: store write: %w", tiered.ErrClosed)
 	}
-	if s.finalized || s.published {
-		return 0, fmt.Errorf("fs: store write after finalize: %w", tiered.ErrClosed)
+	if err := s.publication.ensureWritable(s.path); err != nil {
+		return 0, err
 	}
-	n, err := s.writeFile.Write(p)
-	s.written += int64(n)
+	n, err := s.publication.writeFile.Write(p)
+	s.publication.written += int64(n)
 	if err != nil {
 		return n, fmt.Errorf("fs: write store %q: %w", s.path, err)
 	}
@@ -92,13 +87,13 @@ func (s *Store) ReadAt(p []byte, offset int64) (int, error) {
 	if s.closed {
 		return 0, fmt.Errorf("fs: store read at %d: %w", offset, tiered.ErrClosed)
 	}
-	if !s.finalized || s.readFile == nil {
+	if s.publication.state != publicationFinalized || s.publication.readFile == nil {
 		return 0, fmt.Errorf("fs: store read at %d: store is not finalized", offset)
 	}
 	if offset < 0 {
 		return 0, fmt.Errorf("fs: store read at %d: %w", offset, tiered.ErrInvalidRange)
 	}
-	return s.readFile.ReadAt(p, offset)
+	return s.publication.readFile.ReadAt(p, offset)
 }
 
 // Finalize syncs the temporary file when configured, closes the write side,
@@ -107,52 +102,13 @@ func (s *Store) ReadAt(p []byte, offset int64) (int, error) {
 func (s *Store) Finalize() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.finalized {
+	if s.publication.state == publicationFinalized {
 		return nil
 	}
 	if s.closed {
 		return fmt.Errorf("fs: finalize store: %w", tiered.ErrClosed)
 	}
-	if s.published {
-		return s.openPublishedLocked()
-	}
-	if s.writeFile == nil {
-		return fmt.Errorf("fs: finalize store: %w", tiered.ErrClosed)
-	}
-
-	if s.sync {
-		if err := s.writeFile.Sync(); err != nil {
-			return fmt.Errorf("fs: sync store %q: %w", s.path, err)
-		}
-	}
-	if err := s.writeFile.Close(); err != nil {
-		s.writeFile = nil
-		return fmt.Errorf("fs: close store temp for %q: %w", s.path, err)
-	}
-	s.writeFile = nil
-
-	tempPath := s.tempPath
-	if err := os.Rename(tempPath, s.path); err != nil {
-		// Keep the Store usable so a later Finalize, or the core copy fallback,
-		// can still write to the temporary file.
-		if file, reopenErr := os.OpenFile(tempPath, os.O_WRONLY|os.O_APPEND, 0o600); reopenErr == nil {
-			s.writeFile = file
-		}
-		return fmt.Errorf("fs: publish store %q: %w", s.path, err)
-	}
-	s.tempPath = ""
-	s.published = true
-	return s.openPublishedLocked()
-}
-
-func (s *Store) openPublishedLocked() error {
-	file, err := os.Open(s.path)
-	if err != nil {
-		return fmt.Errorf("fs: reopen published store %q: %w", s.path, err)
-	}
-	s.readFile = file
-	s.finalized = true
-	return nil
+	return s.publication.finalize(s.path, s.sync)
 }
 
 // FinalizeFromCache implements tiered.CacheHandoff. When the Cache is a *Cache
@@ -190,11 +146,11 @@ func (s *Store) FinalizeFromCache(ctx context.Context, cache tiered.Cache, end i
 	if s.closed {
 		return fmt.Errorf("fs: handoff store: %w", tiered.ErrClosed)
 	}
-	if s.finalized {
+	if s.publication.state == publicationFinalized {
 		return nil
 	}
-	if s.published {
-		return s.openPublishedLocked()
+	if s.publication.state == publicationPublished {
+		return s.publication.openPublished(s.path)
 	}
 
 	// Open the cache file before removing the temporary file or publishing the
@@ -258,7 +214,7 @@ func (s *Store) FinalizeFromCache(ctx context.Context, cache tiered.Cache, end i
 
 	// Discard the temporary file first so a successful link leaves no stray
 	// temporary name and a failed link can be retried through the copy path.
-	if err := s.discardTempLocked(); err != nil {
+	if err := s.publication.discardTemp(s.path); err != nil {
 		if closeErr := readFile.Close(); closeErr != nil {
 			return errors.Join(err, fmt.Errorf("fs: close handoff read file %q: %w", cachePath, closeErr))
 		}
@@ -269,17 +225,14 @@ func (s *Store) FinalizeFromCache(ctx context.Context, cache tiered.Cache, end i
 		if closeErr := readFile.Close(); closeErr != nil {
 			linkErr = errors.Join(linkErr, fmt.Errorf("fs: close handoff read file %q: %w", cachePath, closeErr))
 		}
-		if resetErr := s.createTempLocked(); resetErr != nil {
+		if resetErr := s.publication.ensureWritable(s.path); resetErr != nil {
 			return errors.Join(linkErr, resetErr)
 		}
 		return linkErr
 	}
 
 	// The link is published. Commit even if the context is canceled from here on.
-	s.readFile = readFile
-	s.published = true
-	s.finalized = true
-	s.written = end
+	s.publication.commitLinked(readFile, end)
 	return nil
 }
 
@@ -311,35 +264,6 @@ func canonicalPath(path string) (string, error) {
 	return filepath.Join(directory, filepath.Base(absolute)), nil
 }
 
-func (s *Store) createTempLocked() error {
-	file, err := os.CreateTemp(filepath.Dir(s.path), ".store-*.tmp")
-	if err != nil {
-		return fmt.Errorf("fs: create store temp for %q: %w", s.path, err)
-	}
-	s.writeFile = file
-	s.tempPath = file.Name()
-	s.written = 0
-	return nil
-}
-
-func (s *Store) discardTempLocked() error {
-	var errs []error
-	if s.writeFile != nil {
-		if err := s.writeFile.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("fs: close store temp for %q: %w", s.path, err))
-		}
-		s.writeFile = nil
-	}
-	if s.tempPath != "" {
-		if err := os.Remove(s.tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("fs: remove store temp %q: %w", s.tempPath, err))
-		} else {
-			s.tempPath = ""
-		}
-	}
-	return errors.Join(errs...)
-}
-
 // Close closes open descriptors. If the object was never published, Close also
 // removes the temporary file; a published object is left in place. Close is
 // idempotent.
@@ -350,25 +274,5 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
-
-	var errs []error
-	if s.readFile != nil {
-		if err := s.readFile.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("fs: close store read file %q: %w", s.path, err))
-		}
-		s.readFile = nil
-	}
-	if s.writeFile != nil {
-		if err := s.writeFile.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("fs: close store temp for %q: %w", s.path, err))
-		}
-		s.writeFile = nil
-	}
-	if !s.published && s.tempPath != "" {
-		if err := os.Remove(s.tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("fs: remove store temp %q: %w", s.tempPath, err))
-		}
-		s.tempPath = ""
-	}
-	return errors.Join(errs...)
+	return s.publication.close(s.path)
 }

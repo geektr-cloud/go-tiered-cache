@@ -199,6 +199,44 @@ func TestStoreWriteFinalizeRead(t *testing.T) {
 	}
 }
 
+func TestStoreFinalizeRenameFailureCanRetry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.bin")
+	store, err := fs.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+	data := []byte("retry after rename failure")
+	if _, err := store.Write(data); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "child"), []byte("blocks rename"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Finalize(); err == nil {
+		t.Fatal("Finalize renamed over a non-empty directory")
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Finalize(); err != nil {
+		t.Fatalf("retry Finalize: %v", err)
+	}
+	if got := readAtFull(t, store, len(data), 0); !bytes.Equal(got, data) {
+		t.Fatalf("ReadAt = %q, want %q", got, data)
+	}
+	assertNoTempFiles(t, dir)
+}
+
 func TestStoreCloseCleansUnpublishedTemp(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "store.bin")
