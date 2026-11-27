@@ -41,6 +41,65 @@ type object struct {
 	cache   *tiered.SequentialCache
 }
 
+// newObject owns construction and rolls back every resource it acquired on
+// failure. A successfully returned Object transfers ownership to the caller.
+func newObject(target url.URL, root string, client *http.Client) (_ *object, returnErr error) {
+	object := &object{}
+	defer func() {
+		if returnErr != nil {
+			returnErr = errors.Join(returnErr, object.Close())
+		}
+	}()
+
+	var err error
+	object.source, err = httpadapter.NewUpstreamFromURL(target.String(), httpadapter.WithClient(client))
+	if err != nil {
+		return nil, err
+	}
+	name := fmt.Sprintf("%x", sha256.Sum256([]byte(target.String())))
+	object.scratch, err = fsadapter.NewCache(filepath.Join(root, "scratch", name))
+	if err != nil {
+		return nil, err
+	}
+	object.store, err = fsadapter.NewStore(filepath.Join(root, "objects", name))
+	if err != nil {
+		return nil, err
+	}
+	object.cache, err = tiered.NewSequential(tiered.SequentialConfig{
+		Source:     object.source,
+		Cache:      object.scratch,
+		Store:      object.store,
+		BufferSize: 256 * 1024,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return object, nil
+}
+
+// Close releases resources in their existing dependency order. Nil fields make
+// the same method safe for partial construction rollback; each resource owns
+// its own idempotent Close behavior.
+func (o *object) Close() error {
+	if o == nil {
+		return nil
+	}
+	var errs []error
+	if o.cache != nil {
+		errs = append(errs, o.cache.Close())
+	}
+	if o.source != nil {
+		errs = append(errs, o.source.Close())
+	}
+	if o.store != nil {
+		errs = append(errs, o.store.Close())
+	}
+	if o.scratch != nil {
+		errs = append(errs, o.scratch.Close())
+	}
+	return errors.Join(errs...)
+}
+
 func newServer(root, origin string) (*server, error) {
 	parsed, err := url.Parse(origin)
 	if err != nil {
@@ -120,29 +179,10 @@ func (s *server) object(requestPath string) (*object, error) {
 	target.Path = path.Join(s.origin.Path, requestPath)
 	target.RawQuery = ""
 	target.Fragment = ""
-	source, err := httpadapter.NewUpstreamFromURL(target.String(), httpadapter.WithClient(s.client))
+	object, err := newObject(target, s.root, s.client)
 	if err != nil {
 		return nil, err
 	}
-	name := fmt.Sprintf("%x", sha256.Sum256([]byte(target.String())))
-	scratch, err := fsadapter.NewCache(filepath.Join(s.root, "scratch", name))
-	if err != nil {
-		return nil, errors.Join(err, source.Close())
-	}
-	store, err := fsadapter.NewStore(filepath.Join(s.root, "objects", name))
-	if err != nil {
-		return nil, errors.Join(err, source.Close(), scratch.Close())
-	}
-	cache, err := tiered.NewSequential(tiered.SequentialConfig{
-		Source:     source,
-		Cache:      scratch,
-		Store:      store,
-		BufferSize: 256 * 1024,
-	})
-	if err != nil {
-		return nil, errors.Join(err, source.Close(), store.Close(), scratch.Close())
-	}
-	object := &object{source: source, scratch: scratch, store: store, cache: cache}
 	s.objects[requestPath] = object
 	return object, nil
 }
@@ -157,12 +197,7 @@ func (s *server) Close() error {
 
 	var errs []error
 	for _, object := range objects {
-		errs = append(errs,
-			object.cache.Close(),
-			object.source.Close(),
-			object.store.Close(),
-			object.scratch.Close(),
-		)
+		errs = append(errs, object.Close())
 	}
 	return errors.Join(errs...)
 }
