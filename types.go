@@ -90,22 +90,31 @@ type CacheHandoff interface {
 // Config configures a PassiveCache. Source and Cache are required. BufferSize
 // defaults to 64 KiB. A zero PredictableWindow disables waiting for future
 // upstream positions. Zero MaxUpstreams and MaxDownstreams mean unlimited.
+// PrefixSinks is a fixed set of synchronous consumers. Each receives every
+// accepted prefix byte exactly once and in order; contiguous Source fragments
+// are used directly, while Cache reads fill only preceding gaps. A Sink error
+// or short write terminates the cache. Sinks remain caller-owned, and complete
+// object EOF guarantees that every Sink has finished the complete prefix.
 type Config struct {
 	BufferSize        int
 	PredictableWindow int64
 	Source            UpstreamProvider
 	Cache             Cache
 	Store             Store
+	PrefixSinks       []io.Writer
 	MaxUpstreams      int
 	MaxDownstreams    int
 }
 
 // SequentialConfig configures a SequentialCache. Source and Cache are required.
 // BufferSize defaults to 64 KiB. A zero MaxDownstreams means unlimited.
+// PrefixSinks has the same fixed, synchronous prefix-consumer contract as
+// Config.PrefixSinks. Complete object EOF is the result-readiness point.
 type SequentialConfig struct {
 	BufferSize     int
 	Source         SequentialProvider
 	Cache          Cache
 	Store          Store
+	PrefixSinks    []io.Writer
 	MaxDownstreams int
 }

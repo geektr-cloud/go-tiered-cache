@@ -183,6 +183,15 @@ func (c *SequentialCache) processSequentialFragment(u *sequentialUpstream, start
 			c.terminateSequential(fmt.Errorf("tiered: write cache at %d: %w", writeStart, err))
 			return false
 		}
+
+		if c.prefixSinks != nil {
+			c.storageMu.Unlock()
+			if err := c.prefixSinks.writeFragment(writeStart, part); err != nil {
+				c.terminateSequential(err)
+				return false
+			}
+			c.storageMu.Lock()
+		}
 	}
 
 	c.mu.Lock()

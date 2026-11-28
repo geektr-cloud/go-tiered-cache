@@ -28,7 +28,8 @@ type PassiveCache struct {
 	extents   chan Extent
 	closeDone chan struct{}
 
-	scheduler *scheduler
+	scheduler   *scheduler
+	prefixSinks *prefixSinkGroup
 
 	mu          sync.Mutex
 	closed      bool
@@ -93,6 +94,12 @@ func New(config Config) (*PassiveCache, error) {
 		lastActive:        time.Now(),
 	}
 
+	var err error
+	c.prefixSinks, err = newPrefixSinkGroup(c.cache, &c.storageMu, c.bufferSize, config.PrefixSinks)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	c.scheduler = newScheduler(c)
 	c.wg.Add(2)
 	go c.scheduler.loop()

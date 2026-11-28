@@ -48,6 +48,8 @@ type SequentialCache struct {
 	changed   chan struct{}
 	closeDone chan struct{}
 
+	prefixSinks *prefixSinkGroup
+
 	mu          sync.Mutex
 	closed      bool
 	terminalErr error
@@ -104,6 +106,12 @@ func NewSequential(config SequentialConfig) (*SequentialCache, error) {
 		closeDone:      make(chan struct{}),
 		downstreams:    make(map[*sequentialDownstream]struct{}),
 		lastActive:     time.Now(),
+	}
+	var err error
+	c.prefixSinks, err = newPrefixSinkGroup(c.cache, &c.storageMu, c.bufferSize, config.PrefixSinks)
+	if err != nil {
+		cancel()
+		return nil, err
 	}
 	c.wg.Add(1)
 	go c.sequentialExtentLoop()

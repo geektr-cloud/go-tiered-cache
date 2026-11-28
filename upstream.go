@@ -113,6 +113,18 @@ func (c *PassiveCache) processFragment(u *upstream, start int64, n int, buf []by
 		}
 	}
 
+	if c.prefixSinks != nil {
+		c.storageMu.Unlock()
+		for _, r := range missing {
+			part := buf[int(r.start-start):int(r.end-start)]
+			if err := c.prefixSinks.writeFragment(r.start, part); err != nil {
+				c.terminate(err)
+				return false
+			}
+		}
+		c.storageMu.Lock()
+	}
+
 	c.mu.Lock()
 	if c.closed || c.terminalErr != nil || c.useStore || u.destroyed {
 		c.mu.Unlock()
@@ -182,6 +194,12 @@ func (c *PassiveCache) failUpstream(u *upstream, readErr error) {
 		for d := range c.downstreams {
 			overlapStart := max(d.offset, start)
 			overlapEnd := min(d.end, end)
+			if c.extentKnown {
+				// A whole-object reader opened before extent discovery extends
+				// beyond EOF by construction. Only the requested section within
+				// the authoritative extent can be failed by this upstream.
+				overlapEnd = min(overlapEnd, c.extentEnd)
+			}
 			if overlapStart < overlapEnd && len(c.cached.subtract(overlapStart, overlapEnd)) > 0 {
 				c.failDownstreamLocked(d, readErr)
 			}

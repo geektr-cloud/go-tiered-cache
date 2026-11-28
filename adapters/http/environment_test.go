@@ -3,6 +3,7 @@ package http
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/tls"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	tiered "github.com/geektr-cloud/go-tiered-cache"
+	"github.com/geektr-cloud/go-tiered-cache/adapters/digest"
 	fsadapter "github.com/geektr-cloud/go-tiered-cache/adapters/fs"
 	"golang.org/x/net/http2"
 )
@@ -93,12 +95,15 @@ func TestH2CFilesystemIntegration(t *testing.T) {
 			t.Errorf("remove test store: %v", err)
 		}
 	})
+	sha1Sink := digest.NewSHA1()
+	sha256Sink := digest.NewSHA256()
 	cache, err := tiered.New(tiered.Config{
 		Source:         source,
 		Cache:          cacheStorage,
 		Store:          store,
 		BufferSize:     256 * 1024,
 		MaxDownstreams: 16,
+		PrefixSinks:    []io.Writer{sha1Sink, sha256Sink},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -158,11 +163,15 @@ func TestH2CFilesystemIntegration(t *testing.T) {
 		t.Fatalf("protocol verification failed: requests=%d sawHTTP2=%v nonHTTP2=%v", transport.requests.Load(), transport.sawHTTP2.Load(), transport.nonHTTP2.Load())
 	}
 	storeHash := sha256.New()
-	if _, err := io.Copy(storeHash, io.NewSectionReader(store, 0, objectSize)); err != nil {
+	storeSHA1 := sha1.New()
+	if _, err := io.Copy(io.MultiWriter(storeHash, storeSHA1), io.NewSectionReader(store, 0, objectSize)); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(storeHash.Sum(nil), expectedHash[:]) {
 		t.Fatal("published Store hash differs from the source object")
+	}
+	if !bytes.Equal(sha256Sink.Sum(nil), expectedHash[:]) || !bytes.Equal(sha1Sink.Sum(nil), storeSHA1.Sum(nil)) {
+		t.Fatal("PrefixSink hashes differ from the published object")
 	}
 
 	verifyEnvironmentHardLink(t, root, prefix+".link-cache", prefix+".link-store")

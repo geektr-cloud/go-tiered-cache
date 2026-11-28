@@ -18,7 +18,7 @@ The module targets Go 1.25. Core and production adapters use only the standard l
 
 ## Usage
 
-The core package defines the adapter interfaces. The `adapters/http` and `adapters/fs` subpackages provide HTTP sources and filesystem storage; applications can also supply their own implementations.
+The core package defines the adapter interfaces. The `adapters/http` and `adapters/fs` subpackages provide HTTP sources and filesystem storage; `adapters/digest` provides lazy SHA-1 and SHA-256 prefix consumers. Applications can also supply their own implementations.
 
 ```go
 package example
@@ -60,6 +60,37 @@ func copyRange(
 ```
 
 For whole-object reads, both cache types expose `Read(ctx) (io.ReadCloser, error)`. Each call returns an independent reader from offset zero through EOF; there is deliberately no offset or size parameter. For a source that can only open at the beginning of the object, use `NewSequential` with a `SequentialProvider`. A range-capable `UpstreamProvider` can also be used with `NewSequential` by wrapping it with `SequentialFromRanges`; this is a one-way adaptation and does not add range capability to sequential-only sources.
+
+## Prefix digests
+
+Both cache configs accept a fixed `PrefixSinks []io.Writer` for synchronous prefix computations. For example, one download can produce SHA-1 and SHA-256 without rereading the published object:
+
+```go
+sha1Sink := digest.NewSHA1()
+sha256Sink := digest.NewSHA256()
+
+c, err := tiered.New(tiered.Config{
+    Source: source,
+    Cache:  cache,
+    PrefixSinks: []io.Writer{sha1Sink, sha256Sink},
+})
+if err != nil {
+    return err
+}
+reader, err := c.Read(ctx)
+if err == nil {
+    _, err = io.Copy(io.Discard, reader)
+}
+if err != nil {
+    return err // partial input does not establish a complete digest
+}
+sha1Sum := sha1Sink.Sum(nil)
+sha256Sum := sha256Sink.Sum(nil)
+```
+
+Sinks receive each accepted prefix byte in order and at most once. Contiguous source fragments are distributed directly; PassiveCache reads only out-of-order backlog from the Cache through a bounded buffer. All sink calls are synchronous, so a slow sink applies backpressure and a sink error terminates the cache. A successful whole-object EOF means every sink has finished. Empty objects perform no writes and produce the algorithm's standard empty digest. The caller retains sink ownership.
+
+SHA-1 is available for compatibility checksums, not collision-resistant security decisions.
 
 ## Example: Debian CD proxy
 
