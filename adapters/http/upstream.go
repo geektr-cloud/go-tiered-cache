@@ -219,13 +219,13 @@ func (u *Upstream) Open(ctx context.Context, extents chan<- tiered.Extent) (io.R
 		if pending.status == nethttp.StatusOK {
 			if pending.contentLength >= 0 {
 				sendExtent(ctx, extents, tiered.Extent{End: pending.contentLength})
-				return newExactBodyReader(ctx, pending.body, pending.contentLength), nil
+				return newPendingResponseReader(newExactBodyReader(ctx, pending.body, pending.contentLength)), nil
 			}
-			return newBodyReader(ctx, pending.body), nil
+			return newPendingResponseReader(newBodyReader(ctx, pending.body)), nil
 		}
 		if pending.contentRange.start == 0 && pending.contentRange.totalKnown && pending.contentRange.end+1 == pending.contentRange.total {
 			sendExtent(ctx, extents, tiered.Extent{End: pending.contentRange.total})
-			return newExactBodyReader(ctx, pending.body, pending.contentRange.total), nil
+			return newPendingResponseReader(newExactBodyReader(ctx, pending.body, pending.contentRange.total)), nil
 		}
 		if closeErr := pending.body.Close(); closeErr != nil {
 			return nil, fmt.Errorf("tiered/http: discard pending response: %w", closeErr)
@@ -286,12 +286,12 @@ func (u *Upstream) reusePending(ctx context.Context, pending *pendingResponse, o
 			// apply its normal extent-discovery and strict-section semantics.
 			sendExtent(ctx, extents, tiered.Extent{End: pending.contentLength})
 		}
-		return &sectionReader{
+		return newPendingResponseReader(&sectionReader{
 			body:          newBodyReader(ctx, pending.body),
 			skip:          offset,
 			remaining:     size,
 			bodyRemaining: pending.contentLength,
-		}, true, nil
+		}), true, nil
 	}
 
 	if !pending.contentRange.canServe(offset, size) {
@@ -305,12 +305,12 @@ func (u *Upstream) reusePending(ctx context.Context, pending *pendingResponse, o
 	if pending.contentRange.totalKnown {
 		sendExtent(ctx, extents, tiered.Extent{End: pending.contentRange.total})
 	}
-	return &sectionReader{
+	return newPendingResponseReader(&sectionReader{
 		body:          newBodyReader(ctx, pending.body),
 		skip:          offset - pending.contentRange.start,
 		remaining:     size,
 		bodyRemaining: pending.contentRange.end - pending.contentRange.start + 1,
-	}, true, nil
+	}), true, nil
 }
 
 func (u *Upstream) openSequential(ctx context.Context, extents chan<- tiered.Extent) (io.ReadCloser, error) {

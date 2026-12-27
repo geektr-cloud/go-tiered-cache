@@ -9,6 +9,26 @@ import (
 	"sync"
 )
 
+// PendingResponseReader is implemented by readers that consume the response
+// body supplied to NewUpstreamFromResponse. Readers from new HTTP requests and
+// empty readers do not implement it.
+type PendingResponseReader interface {
+	io.ReadCloser
+	UsedPendingResponse() bool
+}
+
+type pendingResponseReader struct {
+	io.ReadCloser
+}
+
+var _ PendingResponseReader = (*pendingResponseReader)(nil)
+
+func newPendingResponseReader(reader io.ReadCloser) io.ReadCloser {
+	return &pendingResponseReader{ReadCloser: reader}
+}
+
+func (*pendingResponseReader) UsedPendingResponse() bool { return true }
+
 // bodyReader closes a response body when its context is cancelled. Close stops
 // the cancellation callback and closes the body exactly once.
 type bodyReader struct {

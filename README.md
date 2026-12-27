@@ -119,7 +119,7 @@ source, err := httpadapter.NewUpstreamFromURL(
 
 `RangeSupport` reports unknown, supported, or unsupported. A URL upstream starts unknown and learns from `Accept-Ranges: bytes` or a valid 206 response. `Open` always uses a plain GET for sequential operation. `ReadSection` uses Range requests and rejects ignored, malformed, or mismatched responses. Servers may return only part of a requested range: the adapter transparently requests subsequent fragments until the section is complete or EOF is established. A fragment that ends before its declared Content-Range fails with `io.ErrUnexpectedEOF` instead of being mistaken for object EOF.
 
-`NewUpstreamFromResponse` reuses an already-received 200 response, or a compatible 206 response, before making new requests. It takes ownership of the response body. A compatible body can be consumed without a request URL; later requests require `resp.Request.URL`. Call `Upstream.Close` to release a pending body that was never handed to a cache reader.
+`NewUpstreamFromResponse` reuses an already-received 200 response, or a compatible 206 response, before making new requests. It takes ownership of the response body. A compatible body can be consumed without a request URL; later requests require `resp.Request.URL`. Call `Upstream.Close` to release a pending body that was never handed to a cache reader. A reader that actually consumes that pending body implements `PendingResponseReader`; readers from new requests and empty readers do not.
 
 `WithExpectedRepresentation(size, strongETag)` pins all subsequent bytes to the representation supplied to `NewUpstreamFromResponse`:
 

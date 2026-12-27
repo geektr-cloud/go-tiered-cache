@@ -34,6 +34,7 @@ func TestResponseOpenReuses200(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	requirePendingResponseMarker(t, reader, true)
 	if got := readAll(t, reader); got != "hello" {
 		t.Fatalf("Open body = %q, want hello", got)
 	}
@@ -96,6 +97,7 @@ func TestResponseWithoutURLReusesFinal206ForOverlongSection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	requirePendingResponseMarker(t, reader, true)
 	if got := readAll(t, reader); got != "hello" {
 		t.Fatalf("body = %q, want hello", got)
 	}
@@ -136,6 +138,7 @@ func TestResponseOpenReusesComplete206(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	requirePendingResponseMarker(t, reader, true)
 	if got := readAll(t, reader); got != "hello" {
 		t.Fatalf("Open body = %q, want hello", got)
 	}
@@ -164,6 +167,7 @@ func TestResponseOpenDiscardsPartial206(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	requirePendingResponseMarker(t, reader, false)
 	if got := readAll(t, reader); got != "0123456789" {
 		t.Fatalf("Open body = %q, want whole object", got)
 	}
@@ -195,6 +199,7 @@ func TestResponseFirstReadSectionReuses200(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadSection: %v", err)
 	}
+	requirePendingResponseMarker(t, reader, true)
 	if got := readAll(t, reader); got != "lo" {
 		t.Fatalf("section = %q, want lo", got)
 	}
@@ -224,6 +229,7 @@ func TestResponseFirstReadSectionSkipsIntoContained206(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadSection: %v", err)
 	}
+	requirePendingResponseMarker(t, reader, true)
 	if got := readAll(t, reader); got != "de" {
 		t.Fatalf("section = %q, want de", got)
 	}
@@ -253,6 +259,7 @@ func TestResponse206NotContainedDiscardsPending(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadSection: %v", err)
 	}
+	requirePendingResponseMarker(t, reader, false)
 	if got := readAll(t, reader); got != "56" {
 		t.Fatalf("section = %q, want 56", got)
 	}
@@ -286,6 +293,7 @@ func TestResponse200WithoutRangeAdvertiseIsNotReused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadSection: %v", err)
 	}
+	requirePendingResponseMarker(t, reader, false)
 	if got := readAll(t, reader); got != "he" {
 		t.Fatalf("section = %q, want he", got)
 	}
@@ -543,4 +551,52 @@ func TestNoExtentForUnknownContentLength(t *testing.T) {
 	}
 	_ = readAll(t, reader)
 	wantNoExtent(t, extents)
+}
+
+func TestPendingResponseReaderCloseForwards(t *testing.T) {
+	closeErr := errors.New("close failure")
+	body := &errorCloseBody{trackingBody: newTrackingBody("hello"), err: closeErr}
+	resp := testResponse(nethttp.StatusOK, "http://example.test/object", nil, body, 5)
+	u, err := NewUpstreamFromResponse(resp)
+	if err != nil {
+		t.Fatalf("NewUpstreamFromResponse: %v", err)
+	}
+	reader, err := u.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	requirePendingResponseMarker(t, reader, true)
+	if err := reader.Close(); !errors.Is(err, closeErr) {
+		t.Fatalf("Close error = %v, want %v", err, closeErr)
+	}
+	if !body.isClosed() {
+		t.Fatal("reader Close did not close pending body")
+	}
+}
+
+func requirePendingResponseMarker(t *testing.T, reader io.ReadCloser, want bool) {
+	t.Helper()
+	pending, ok := reader.(PendingResponseReader)
+	if !want {
+		if ok {
+			t.Fatal("reader from a new HTTP request implements PendingResponseReader")
+		}
+		return
+	}
+	if !ok {
+		t.Fatal("reader reusing a pending response does not implement PendingResponseReader")
+	}
+	if !pending.UsedPendingResponse() {
+		t.Fatal("UsedPendingResponse = false, want true")
+	}
+}
+
+type errorCloseBody struct {
+	*trackingBody
+	err error
+}
+
+func (b *errorCloseBody) Close() error {
+	_ = b.trackingBody.Close()
+	return b.err
 }
