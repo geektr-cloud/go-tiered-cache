@@ -42,6 +42,12 @@ func (u *Upstream) transitionRangeResponse(resp *nethttp.Response, start, reques
 			closeResponseBody(body)
 			return rangeTransition{}, err
 		}
+		if u.representation != nil {
+			if err := u.representation.validateRange(resp, parsed, targetString(u.target)); err != nil {
+				closeResponseBody(body)
+				return rangeTransition{}, err
+			}
+		}
 		transition := rangeTransition{fragment: &rangeFragment{body: body, contentRange: parsed}}
 		if parsed.totalKnown {
 			transition.extent = tiered.Extent{End: parsed.total}
@@ -52,6 +58,9 @@ func (u *Upstream) transitionRangeResponse(resp *nethttp.Response, start, reques
 	case nethttp.StatusOK:
 		u.markUnsupported()
 		closeResponseBody(body)
+		if u.representation != nil {
+			return rangeTransition{}, fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: server ignored Range and returned 200: %w: %w", u.target, start, requestedEnd, ErrRepresentationChanged, ErrRangeUnsupported)
+		}
 		return rangeTransition{}, fmt.Errorf("tiered/http: range GET %s bytes=%d-%d: server ignored Range and returned 200: %w", u.target, start, requestedEnd, ErrRangeUnsupported)
 
 	case nethttp.StatusRequestedRangeNotSatisfiable:

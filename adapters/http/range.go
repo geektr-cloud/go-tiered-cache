@@ -47,6 +47,9 @@ var (
 	// ErrUnsupportedContentEncoding is returned for an existing response whose
 	// body is not the identity representation used by subsequent range requests.
 	ErrUnsupportedContentEncoding = errors.New("tiered/http: unsupported Content-Encoding")
+	// ErrRepresentationChanged is returned when WithExpectedRepresentation
+	// detects that a response cannot belong to the initial representation.
+	ErrRepresentationChanged = errors.New("tiered/http: representation changed")
 	// ErrClosed is returned when an operation is attempted after Close.
 	ErrClosed = errors.New("tiered/http: upstream closed")
 )

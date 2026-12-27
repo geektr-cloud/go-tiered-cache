@@ -63,3 +63,7 @@ _Avoid_: Cache reclamation, partial Store activation
 **Stalled Time**:
 The current continuous period in which an instance has no Downstream, Upstream, or Store finalization activity. It does not measure an individual reader's blocked time.
 _Avoid_: Blocked time, read latency
+
+**Representation Consistency**:
+The property that separately obtained byte streams belong to the same Object version. A matching byte offset alone does not establish this property.
+_Avoid_: Range validity, cache freshness

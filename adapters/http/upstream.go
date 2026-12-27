@@ -26,6 +26,8 @@ type Upstream struct {
 
 	rangeSupport atomic.Int32
 
+	representation *representationExpectation
+
 	mu        sync.Mutex
 	pending   *pendingResponse
 	closed    bool
@@ -46,11 +48,15 @@ var (
 )
 
 // NewUpstreamFromURL constructs an Upstream for rawURL. Range capability starts
-// unknown and is discovered from responses.
+// unknown and is discovered from responses. WithExpectedRepresentation is
+// rejected because this constructor has no initial response baseline.
 func NewUpstreamFromURL(rawURL string, opts ...Option) (*Upstream, error) {
 	cfg, err := applyOptions(opts)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.expectedRepresentation != nil {
+		return nil, errors.New("tiered/http: WithExpectedRepresentation requires an initial response; use NewUpstreamFromResponse")
 	}
 	target, err := parseTargetURL(rawURL)
 	if err != nil {
@@ -100,6 +106,14 @@ func NewUpstreamFromResponse(resp *nethttp.Response, opts ...Option) (*Upstream,
 			URL:        targetString(target),
 		}
 	}
+	var representation *representationExpectation
+	if cfg.expectedRepresentation != nil {
+		representation = newRepresentationExpectation(*cfg.expectedRepresentation, resp.Header)
+		if err := representation.validateInitial(resp, targetString(target)); err != nil {
+			closeResponseBody(resp.Body)
+			return nil, err
+		}
+	}
 	if encoding := strings.TrimSpace(resp.Header.Get("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
 		closeResponseBody(resp.Body)
 		return nil, fmt.Errorf("tiered/http: response %s uses %q: %w", targetString(target), encoding, ErrUnsupportedContentEncoding)
@@ -112,9 +126,10 @@ func NewUpstreamFromResponse(resp *nethttp.Response, opts ...Option) (*Upstream,
 	headers = mergeHeader(headers, cfg.header)
 
 	u := &Upstream{
-		client:  cfg.buildClient(),
-		target:  target,
-		headers: headers,
+		client:         cfg.buildClient(),
+		target:         target,
+		headers:        headers,
+		representation: representation,
 	}
 
 	body := resp.Body
@@ -325,6 +340,12 @@ func (u *Upstream) openSequential(ctx context.Context, extents chan<- tiered.Ext
 		}
 	}
 	u.observeAcceptRanges(resp.Header)
+	if u.representation != nil {
+		if err := u.representation.validateFull(resp, u.target.String()); err != nil {
+			closeResponseBody(body)
+			return nil, err
+		}
+	}
 	if contentLength := responseContentLength(resp); contentLength >= 0 {
 		sendExtent(ctx, extents, tiered.Extent{End: contentLength})
 		return newExactBodyReader(ctx, body, contentLength), nil

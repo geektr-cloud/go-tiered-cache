@@ -121,6 +121,19 @@ source, err := httpadapter.NewUpstreamFromURL(
 
 `NewUpstreamFromResponse` reuses an already-received 200 response, or a compatible 206 response, before making new requests. It takes ownership of the response body. A compatible body can be consumed without a request URL; later requests require `resp.Request.URL`. Call `Upstream.Close` to release a pending body that was never handed to a cache reader.
 
+`WithExpectedRepresentation(size, strongETag)` pins all subsequent bytes to the representation supplied to `NewUpstreamFromResponse`:
+
+```go
+source, err := httpadapter.NewUpstreamFromResponse(
+	resp,
+	httpadapter.WithExpectedRepresentation(size, etag),
+)
+```
+
+The size must be non-negative. An empty ETag disables ETag proof; a non-empty value must be a quoted strong ETag and every response must repeat it exactly. The initial 200 must declare exactly `size` bytes, while an initial or subsequent 206 must declare that size as its Content-Range total. Full GET and Range responses must use identity encoding, must not be `multipart/byteranges`, and must preserve the initial response's Vary field-name set regardless of case or order. A Range answered with 200 remains an error rather than a full-body fallback.
+
+The option is valid only with `NewUpstreamFromResponse`; `NewUpstreamFromURL` rejects it because no initial Vary baseline exists. Validation failures close the response body before returning a reader and wrap `ErrRepresentationChanged`, so callers can use `errors.Is`. Existing fragment-offset and Content-Length checks, plus short-body and overlong-body reader behavior, remain unchanged. The adapter does not retry or select another edge after a mismatch. Without this option, metadata validation behavior is unchanged.
+
 ## Filesystem storage
 
 `adapters/fs` provides per-object storage:

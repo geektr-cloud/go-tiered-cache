@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"fmt"
 	nethttp "net/http"
 	"net/textproto"
 	"strings"
@@ -12,9 +13,10 @@ import (
 type Option func(*config) error
 
 type config struct {
-	client    *nethttp.Client
-	transport nethttp.RoundTripper
-	header    nethttp.Header
+	client                 *nethttp.Client
+	transport              nethttp.RoundTripper
+	header                 nethttp.Header
+	expectedRepresentation *representationConfig
 }
 
 // WithClient sets the HTTP client used for new requests. The client is shared,
@@ -49,6 +51,26 @@ func WithHeader(header nethttp.Header) Option {
 	snapshot := canonicalHeader(header)
 	return func(c *config) error {
 		c.header = mergeHeader(c.header, snapshot)
+		return nil
+	}
+}
+
+// WithExpectedRepresentation requires every response to belong to the
+// representation established by the existing response passed to
+// NewUpstreamFromResponse. Size must be non-negative. A non-empty strongETag
+// must be a quoted strong HTTP ETag and is required verbatim on every response;
+// an empty strongETag disables ETag validation. The initial response supplies
+// the Vary field-name baseline. NewUpstreamFromURL rejects this option because
+// it has no initial response from which to establish that baseline.
+func WithExpectedRepresentation(size int64, strongETag string) Option {
+	return func(c *config) error {
+		if size < 0 {
+			return errors.New("tiered/http: negative expected representation size")
+		}
+		if strongETag != "" && !isStrongETag(strongETag) {
+			return fmt.Errorf("tiered/http: invalid strong ETag %q", strongETag)
+		}
+		c.expectedRepresentation = &representationConfig{size: size, strongETag: strongETag}
 		return nil
 	}
 }
